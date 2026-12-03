@@ -41,6 +41,19 @@ class WorkerMetrics:
         # or the cadence skip. It is NOT a drop: frames_dropped stays the
         # load-shedding counter, frames_skipped the deliberate-skip counter.
         self.frames_skipped = 0
+        # reads_skipped counts LOOP ITERATIONS where ingestion deliberately
+        # did NOT call reader.read() because the pipeline was under
+        # backpressure (SHM free pool below the shed floor, or pipeline
+        # pressure > 0.7). NO video frame was decoded on those iterations,
+        # so charging them to frames_dropped/drops_other inflated the drop
+        # counter with spin iterations (Dec-3 run: 183,144 "drops"/feed vs
+        # ~1,850 shed log lines -- a ~100x overstatement that made the
+        # Sep-09 drop-cause split meaningless exactly where the bulk of the
+        # drops live). Backpressure shed volume is visible HERE instead.
+        # Real dropped frames (read, then encode/acquire/queue failure)
+        # still count in frames_dropped and continue to sum with the three
+        # drops_* causes above.
+        self.reads_skipped = 0
         self.errors = 0
         self.shm_leaks = 0
         self.start_time = time.monotonic()
@@ -74,6 +87,7 @@ class WorkerMetrics:
             "drops_shm_recycled": self.drops_shm_recycled,
             "drops_output_full": self.drops_output_full,
             "drops_other": self.drops_other,
+            "reads_skipped": self.reads_skipped,
             "shm_leaks": self.shm_leaks,
             "errors": self.errors,
             "uptime_seconds": uptime,

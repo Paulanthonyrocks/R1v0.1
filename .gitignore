@@ -90,6 +90,11 @@ backend/tests/*
 # Oct-20: incident acknowledge/resolve must attribute to the authenticated
 # admin, not the literal "operator" audit default.
 !backend/tests/test_incident_attribution.py
+# Dec-03: the geo backfill must run on the per-frame safety-queue path as well
+# as the display path (non-deduped frames were reaching AnalyticsService with
+# no lat/long -> 2,708 TrafficDataCache rejections), and must never overwrite
+# feed-supplied coords.
+!backend/tests/test_result_processor_geo_backfill.py
 # Tailgating / behavior-events tests: ignored per user request (fall under
 # backend/tests/* above); kept locally, not committed.
 backend/app/tests/

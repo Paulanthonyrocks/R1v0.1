@@ -106,7 +106,14 @@ feed_manager:
   # "terminated" and were still releasing SHM/Redis). Worst case is this x
   # feed count, so it is negligible at 3-8 feeds and material at 24 -- re-tune
   # if the pool grows. See FeedManagerConstants.FEED_STOP_GRACE_S_DEFAULT.
-  stop_grace_seconds: 1.0
+  # Raised 1.0 -> 2.5 (2026-12-03 run): the child breaks its loop on SIGINT,
+  # logs its loop exit, and only THEN finishes post-loop cleanup (SHM release,
+  # Redis close) -- under load that cleanup exceeded 1.0s, so Feed_1 was
+  # SIGTERMed on a normal shutdown ("did not exit within 1000ms after
+  # stop_event.set()") even though it had already terminated. The escalation
+  # is safe late and expensive early; 2.5s covers the observed cleanup at
+  # 15fps throttle. Worst case at 8 feeds = 20s, vs timeout_graceful_shutdown=25.
+  stop_grace_seconds: 2.5
   # Workload headroom: raised from 5 (was 3 feeds; now 5 configured). Kept at
   # 8 -- NOT filled to the brim: 5 feeds x 15fps at imgsz 960 (fp32) is
   # already ~1 card of compute; adding feeds past ~7 just piles onto the
@@ -124,10 +131,15 @@ firebase_admin:
 # Legacy top-level fps (kept for backward compatibility). Must match
 # video_output.fps and video_processing.target_fps.
 # Reduced from 8 to 5 to match sustainable inference throughput (~2-5 fps/worker).
-# STRESS RUN (temporary): raised 5 -> 15 (native sample-video fps, i.e. no
-# throttle) to find the real ingest ceiling and exercise the drop split +
-# global_skip_factor backlog valve. Revert all three fps keys to 5 after.
-fps: 15
+# STRESS RUN 2026-12-03 (raised to 15 = native sample fps) COMPLETED and
+# reverted: the run found the real ceiling -- ingestion decoded at ~19.8 fps
+# instantaneous while inference drained ~7.1 fps/feed (pool=2, Worker 0
+# double-booked, track_post ~60 ms/frame), so the SHM shed latch + aged-out
+# guard carried the whole 33-min run (5,529 shed warnings, pool pinned
+# 20-33% free). Keep 5: ingest at the drain rate and the shed valve stays
+# quiet. If a future stress run is needed, copy the video back to v2 to
+# revert in one edit.
+fps: 5
 incident_detection:
   congestion_speed_threshold: 20
   density_threshold: 10
@@ -761,7 +773,16 @@ performance:
   # Hysteresis resume threshold for the decode-shed latch. Shedding engages below
   # shm_min_free_fraction and only releases once the free fraction climbs back to
   # this level. Must exceed shm_min_free_fraction.
-  shm_resume_fraction: 0.40
+  # 2026-12-03 live run: the free pool NEVER exceeded ~33.4% in steady state
+  # (ingestion shed ~93 reads/s/feed at the old 15fps throttle while 2 TRT
+  # workers drained ~7.1 fps/feed), so a resume band of 0.35-0.40 was
+  # UNREACHABLE by construction -- every latch was released by the 30s
+  # starvation guard ("aged out ... forcing decode resumption" x85), not by
+  # hysteresis. Lowered to 0.30 so the band sits inside the pool's real
+  # operating range and the latch can recover on its own; revisit upward only
+  # if throughput improves (pool=3, faster track_post) or fps drops back to 5
+  # -- at 5fps ingest the shed rarely engages at all.
+  shm_resume_fraction: 0.30
   # Starvation guard: a feed latched in the hysteresis band force-resumes after
   # this many seconds even if the pool never reaches shm_resume_fraction —
   # prevents one feed blacking out indefinitely while others oscillate inside
@@ -1286,7 +1307,7 @@ video_output:
   # Reduced from 8 to 5 to match sustainable inference throughput (~2-5 fps/worker).
   # STRESS RUN (temporary): 5 -> 15 = native fps, removes the ingest throttle.
   # Watch METRICS drop split + SHM-STATS free fraction; revert to 5 after.
-  fps: 15
+  fps: 5
   # JPEG quality for the WIRE copy the inference worker re-encodes from the
   # raw SHM frame (perception runs on raw BGR; this JPEG is only the
   # central_output / recording payload). Kept at the historical 70 so tunnel
@@ -1312,7 +1333,9 @@ video_processing:
   # Reduced from 15 to 8 to match sustainable ingestion/inference throughput.
   # Reduced from 8 to 5 to match sustainable inference throughput (~2-5 fps/worker).
   # STRESS RUN (temporary): 5 -> 15 to match target_fps; revert to 5 after.
-  target_fps: 15
+  # 2026-12-03: stress run COMPLETED (ingest ceiling ~19.8 fps vs drain
+  # ~7.1 fps/feed) and reverted. Keep at the drain rate.
+  target_fps: 5
   # Adaptive streaming: when TRUE the pipeline ships TWO JPEGs per frame
   # (full-res and a downscaled "small" tier) and lets the broadcaster pick by
   # client RTT. This is a bandwidth-conservation optimization for mixed

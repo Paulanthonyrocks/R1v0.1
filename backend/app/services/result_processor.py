@@ -117,6 +117,7 @@ _NON_SMOOTHED_METRIC_KEYS = frozenset({
     "drops_shm_recycled",         # monotonic counter (drop-cause split, Sep-09)
     "drops_output_full",          # monotonic counter (drop-cause split, Sep-09)
     "drops_other",                # monotonic counter (drop-cause split, Sep-09)
+    "reads_skipped",             # monotonic counter (backpressure shed reads, Dec-03)
     "errors",                     # monotonic counter
     "shm_leaks",                  # monotonic counter
     "uptime_seconds",             # monotonically increasing
@@ -533,6 +534,46 @@ class ResultProcessor:
             except Exception as e:
                 logger.error(f"Error in safety/analytics consumer: {e}", exc_info=True)
 
+    def _backfill_geo_coords(self, feed_id: str, metrics: Optional[Dict[str, Any]]) -> None:
+        """Backfill latitude/longitude onto a per-frame metrics dict from the
+        feed's registry entry.
+
+        The inference worker does not embed lat/long into per-frame metrics;
+        the FeedManager registry stores them on the feed's FeedConfigInfo
+        (config.yaml sample_feeds / the add-feed API). AnalyticsService.
+        process_feed_metrics reads metrics["latitude"/"longitude"] to key the
+        TrafficDataCache, so a dict without them is rejected wholesale --
+        Dec-3 run: 2,708 "missing latitude or longitude" warnings and a
+        near-empty TrafficDataCache.
+
+        CRITICAL ORDERING (the bug that audit found): this backfill used to
+        live ONLY in _process_frame_data, which runs solely for the DISPLAY
+        dedup-latest frame per feed per 1/video_output.fps window. The
+        analytics hook, however, fires per frame from
+        _route_safety_and_analytics on the safety queue -- so every
+        NON-deduped frame in a burst reached AnalyticsService with no
+        coordinates (Feed_2, the burstiest feed, had 91% of the rejections).
+        Both paths therefore call this helper; it is idempotent (only fills
+        keys that are None) so calling it twice on a shared dict is a no-op,
+        and a feed that legitimately supplies its own coords is never
+        overwritten.
+        """
+        if not metrics:
+            return
+        entry = self.registry.get_entry(feed_id) if self.registry else None
+        if not entry:
+            return
+        cfg = entry.get("config_info")
+        if cfg is None:
+            return
+        lat = getattr(cfg, "latitude", None)
+        lon = getattr(cfg, "longitude", None)
+        if lat is not None and lon is not None:
+            if metrics.get("latitude") is None:
+                metrics["latitude"] = lat
+            if metrics.get("longitude") is None:
+                metrics["longitude"] = lon
+
     async def _route_safety_and_analytics(self, feed_id, frame_idx, frame_bytes, metrics, vehicles, extra):
         """DB metrics queue + safety/incident hook + recording pump for ONE
         processed frame.
@@ -542,6 +583,10 @@ class ResultProcessor:
         recording may not. (Formerly the hook and pump lived inline in
         _process_frame_data, which the dedup gate could skip entirely.)
         """
+        # Geo backfill BEFORE any consumer reads the dict: the analytics
+        # worker queue, the analytics hook (TrafficDataCache / incident
+        # locations) and the recording pump all key off lat/long.
+        self._backfill_geo_coords(feed_id, metrics)
         # Forward to analytics worker for DB persistence of feed_metrics
         if self._analytics_input_queue and metrics:
             try:
@@ -588,28 +633,11 @@ class ResultProcessor:
         try:
             logger.debug(f"[RESULT_PROC] Processing frame data: feed={feed_id}, frame_idx={frame_idx}, frame_bytes_size={len(frame_bytes) if frame_bytes else 0}")
 
-            # 0. Resolve feed geo-coordinates. The inference worker does not
-            # embed latitude/longitude into the per-frame metrics dict, but the
-            # FeedManager registry stores them on the feed's FeedConfigInfo when
-            # the feed is registered (e.g. from config.yaml sample_feeds or the
-            # add-feed API). AnalyticsService.process_feed_metrics reads
-            # metrics["latitude"/"longitude"] to key the TrafficDataCache, so we
-            # backfill them here from the registry when absent. Without this,
-            # every feed logs "missing latitude or longitude" and never lands in
-            # the data cache. Only backfill when truly missing so a feed that
-            # legitimately supplies its own coords (e.g. live API with coords)
-            # is never overwritten.
+            # 0. Resolve feed geo-coordinates (see _backfill_geo_coords for
+            # why this must ALSO run on the per-frame path). Idempotent, so
+            # the safety-queue path having already run it is fine.
+            self._backfill_geo_coords(feed_id, metrics)
             entry = self.registry.get_entry(feed_id)
-            if entry and metrics:
-                cfg = entry.get("config_info")
-                if cfg is not None:
-                    lat = getattr(cfg, "latitude", None)
-                    lon = getattr(cfg, "longitude", None)
-                    if lat is not None and lon is not None:
-                        if metrics.get("latitude") is None:
-                            metrics["latitude"] = lat
-                        if metrics.get("longitude") is None:
-                            metrics["longitude"] = lon
             
             # 1. Update registry metrics with Exponential Moving Average (EMA) to smooth spikes.
             # The previous shape only smoothed scalars (isinstance(int,float)) and used a

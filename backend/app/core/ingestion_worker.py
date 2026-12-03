@@ -481,9 +481,13 @@ def ingestion_worker(
                 frame_check_counter += 1
 
                 if cached_pressure > 0.7:
-                    metrics.frames_dropped += 1
-                    metrics.drops_other += 1
-                    if metrics.frames_dropped % 100 == 0:
+                    # No frame is read on this iteration, so this is NOT a
+                    # dropped frame -- count it as a skipped READ (see
+                    # WorkerMetrics.reads_skipped). Charging spin iterations
+                    # to frames_dropped inflated the drop counter ~100x and
+                    # made the drop-cause split unreadable (Dec-3 run audit).
+                    metrics.reads_skipped += 1
+                    if metrics.reads_skipped % 100 == 0:
                         logger.warning(
                             f"[{feed_id}] Pipeline pressure high ({cached_pressure:.2f}). "
                             f"Skipping read for frame."
@@ -524,9 +528,14 @@ def ingestion_worker(
                             f"({_free_frac:.1%} >= {_shm_resume_fraction:.1%}); resuming decode."
                         )
                     if _shedding:
-                        metrics.frames_dropped += 1
-                        metrics.drops_other += 1
-                        if metrics.frames_dropped % 100 == 0:
+                        # Shedding happens BEFORE reader.read() (the decoder
+                        # is deliberately not advanced), so no video frame
+                        # was decoded here -- this is a skipped READ, not a
+                        # dropped frame (Dec-3 run: 183,144 iterations/feed
+                        # charged to frames_dropped, a ~100x overstatement
+                        # vs real skipped frames bounded by the source fps).
+                        metrics.reads_skipped += 1
+                        if metrics.reads_skipped % 100 == 0:
                             if _free_frac < shm_min_free_fraction:
                                 _why = (
                                     f"below floor ({_free_frac:.1%} < "
