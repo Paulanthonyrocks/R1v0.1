@@ -2,7 +2,7 @@ import { renderHook, act } from '@testing-library/react';
 import { createElement, ReactNode } from 'react';
 import { useAuth, AuthProvider } from '../../lib/auth/AuthProvider';
 import { auth } from '../../lib/firebase';
-import { onAuthStateChanged, User } from 'firebase/auth';
+import { onAuthStateChanged, User } from '@firebase/auth';
 import { TokenManager } from '../../lib/auth/TokenManager';
 
 // Mock Firebase and TokenManager
@@ -10,7 +10,7 @@ jest.mock('../../lib/firebase', () => ({
   auth: {},
 }));
 
-jest.mock('firebase/auth', () => ({
+jest.mock('@firebase/auth', () => ({
   onAuthStateChanged: jest.fn(),
 }));
 

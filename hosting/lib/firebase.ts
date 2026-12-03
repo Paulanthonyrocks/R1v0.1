@@ -1,10 +1,10 @@
 "use client";
 
-import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
-import { Auth, getAuth, connectAuthEmulator } from 'firebase/auth';
-import { Firestore, getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
-import { getStorage, connectStorageEmulator } from "firebase/storage";
-import { getFunctions, connectFunctionsEmulator } from "firebase/functions";
+import { initializeApp, getApps, getApp, FirebaseApp } from '@firebase/app';
+import { Auth, getAuth, connectAuthEmulator } from '@firebase/auth';
+import { Firestore, getFirestore, connectFirestoreEmulator } from '@firebase/firestore';
+import { getStorage, connectStorageEmulator } from '@firebase/storage';
+import { getFunctions, connectFunctionsEmulator } from '@firebase/functions';
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,

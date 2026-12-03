@@ -3,8 +3,8 @@
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { auth } from '@/lib/firebase';
-import { signInWithEmailAndPassword } from 'firebase/auth';
-import { FirebaseError } from 'firebase/app';
+import { signInWithEmailAndPassword } from '@firebase/auth';
+import { FirebaseError } from '@firebase/app';
 import MatrixButton from '@/components/MatrixButton';
 import { AlertTriangle, Signal, Clock, BatteryFull } from 'lucide-react';
 

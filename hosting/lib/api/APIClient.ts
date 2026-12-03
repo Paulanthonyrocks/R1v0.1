@@ -1,5 +1,5 @@
 import { TokenManager } from '../auth/TokenManager';
-import * as auth from 'firebase/auth';
+import * as auth from '@firebase/auth';
 import { errorNotifier } from '../utils/errorNotifier';
 import { getApiBrowserBaseURL, withTunnelPassword, getTunnelPassword, getTunnelAuthToken } from './backendBaseUrl';
 

@@ -3,8 +3,8 @@
 import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { auth } from '@/lib/firebase';
-import { createUserWithEmailAndPassword } from 'firebase/auth';
-import { FirebaseError } from 'firebase/app';
+import { createUserWithEmailAndPassword } from '@firebase/auth';
+import { FirebaseError } from '@firebase/app';
 import { AlertTriangle, Signal, Clock, BatteryFull } from 'lucide-react'; // Import error icon
 
 const SignupPage: React.FC = () => {

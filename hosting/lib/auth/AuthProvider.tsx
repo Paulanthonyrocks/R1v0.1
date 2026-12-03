@@ -2,7 +2,7 @@
 
 import { useEffect, useState, createContext, useContext, ReactNode } from 'react';
 import { auth } from '@/lib/firebase';
-import { onAuthStateChanged, User } from 'firebase/auth';
+import { onAuthStateChanged, User } from '@firebase/auth';
 import { TokenManager } from '@/lib/auth/TokenManager';
 import { UserRole } from '@/lib/auth/roles';
 

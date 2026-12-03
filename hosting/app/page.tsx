@@ -15,7 +15,7 @@ import {
   Info,
   CloudSun
 } from 'lucide-react';
-import { getAuth, signOut } from 'firebase/auth';
+import { getAuth, signOut } from '@firebase/auth';
 import RetroModal from '@/components/ui/RetroModal';
 
 // Main menu items

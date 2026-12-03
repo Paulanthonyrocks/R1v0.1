@@ -103,3 +103,4 @@ backend/test_frametimer_manual.py
 backend/test_path_resolution.py
 hosting/test_dirname.js
 hosting/test_node.js
+hosting/AGENTS.md

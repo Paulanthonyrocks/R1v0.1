@@ -1,4 +1,4 @@
-import { User, IdTokenResult } from 'firebase/auth';
+import { User, IdTokenResult } from '@firebase/auth';
 
 export class TokenManager {
     private sessionGeneration = 0;

@@ -1,6 +1,6 @@
 import React, { createContext, useContext } from 'react';
 import { UserRole } from '@/lib/auth/roles';
-import { User, signOut, getAuth } from 'firebase/auth';
+import { User, signOut, getAuth } from '@firebase/auth';
 import { app } from '@/lib/firebase';
 import { useAuth } from './AuthProvider';
 
