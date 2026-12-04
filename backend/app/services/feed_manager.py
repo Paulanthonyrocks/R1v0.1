@@ -1046,7 +1046,22 @@ class FeedManager:
         logger.info("Stopping Inference Pool...")
         self._inference_stop_event.set()
 
-        for _ in range(50):
+        # Graceful window for workers to exit after the global stop signal.
+        # 5s (50 x 0.1s) was too tight at 5fps with pool=2: both workers still
+        # needed the full window on the 2026-12-04 clean shutdown
+        # ("Forcing termination of Inference Worker InferenceWorker-0/-1"),
+        # i.e. terminate() fired while a worker was finishing its last batch
+        # and releasing SHM. Configurable because the right value scales with
+        # per-worker feed count and batch size; 10s default costs at most 5s
+        # of extra shutdown under timeout_graceful_shutdown=25.
+        pool_grace = float(
+            self.config.get("feed_manager", {}).get(
+                "inference_pool_stop_grace_seconds",
+                FeedManagerConstants.INFERENCE_POOL_STOP_GRACE_S_DEFAULT,
+            )
+        )
+        pool_ticks = max(1, int(pool_grace / 0.1))
+        for _ in range(pool_ticks):
             try:
                 self._central_output_queue.get_nowait()
             except Exception:

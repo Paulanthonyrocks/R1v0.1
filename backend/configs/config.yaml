@@ -114,6 +114,16 @@ feed_manager:
   # is safe late and expensive early; 2.5s covers the observed cleanup at
   # 15fps throttle. Worst case at 8 feeds = 20s, vs timeout_graceful_shutdown=25.
   stop_grace_seconds: 2.5
+  # Graceful window for the INFERENCE POOL to exit after the global stop
+  # signal at shutdown (feed_manager._stop_inference_pool). Was a hardcoded
+  # 5s (50 x 0.1s); the 2026-12-04 clean 5fps shutdown still needed the full
+  # window for BOTH pool workers ("Forcing termination of Inference Worker
+  # -0/-1" at +5s) because a worker finishing its last batch + SHM release
+  # takes longer than 5s. 10s absorbs that at normal frame rates; worst case
+  # adds 5s of shutdown, bounded by timeout_graceful_shutdown=25. Lower toward
+  # 5 only if a genuinely wedged worker must be reaped fast (terminate/kill
+  # still fire after the window either way).
+  inference_pool_stop_grace_seconds: 10.0
   # Workload headroom: raised from 5 (was 3 feeds; now 5 configured). Kept at
   # 8 -- NOT filled to the brim: 5 feeds x 15fps at imgsz 960 (fp32) is
   # already ~1 card of compute; adding feeds past ~7 just piles onto the
@@ -897,12 +907,14 @@ metrics_averaging_window_seconds: 30
 # feed_manager headline uses these instead of since-boot session averages).
 metrics_recent_window_seconds: 60
 roi_processing:
-  crop_rect:
-  - 0
-  - 0
-  - 640
-  - 480
-  enabled: false
+  # Dead keys removed 2026-12-04: `enabled` and `crop_rect` — both
+  # grep-verified zero readers (the live crop is driven by the SAVED
+  # polygon's own bounding box in core_module._preprocess_frame, not by a
+  # rect here). What remains read: `polygon_points` (core_module init +
+  # lane rows) and `exclusion_zones` (detection.initialize_roi). Per-feed
+  # polygons arrive over UPDATE_FEED_CONFIG / the REST PATCH, persisted to
+  # feeds_config.json, not via this file — a plain fillPoly polygon of
+  # normalized {x, y} points is supported when an operator wants one.
   polygon_points: null
 safety_analytics:
   # Wrong-way cosine threshold (SafetyMonitor._check_wrong_way): dot of vehicle

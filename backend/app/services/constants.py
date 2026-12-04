@@ -20,6 +20,15 @@ class FeedManagerConstants:
     # 3-8 feeds and material at 24. Raise it if genuine stalls are being
     # masked; the escalation and force-kill paths below still bound the wait.
     FEED_STOP_GRACE_S_DEFAULT = 1.0
+    # Graceful window for the INFERENCE POOL to exit after the global stop
+    # signal at shutdown (feed_manager._stop_inference_pool). The hardcoded
+    # equivalent was 5s (50 x 0.1s); on the 2026-12-04 clean 5fps shutdown
+    # BOTH pool workers still needed the full window, so terminate() fired
+    # while a worker was finishing its last batch and releasing SHM. 10s
+    # absorbs that cleanup; worst case adds 5s under uvicorn's
+    # timeout_graceful_shutdown=25. Configurable at
+    # feed_manager.inference_pool_stop_grace_seconds.
+    INFERENCE_POOL_STOP_GRACE_S_DEFAULT = 10.0
     QUEUE_MAX_SIZE = 500
     QUEUE_DRAIN_LIMIT = 100
     MAX_METRICS_HISTORY_LENGTH = 1000

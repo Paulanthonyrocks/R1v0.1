@@ -122,6 +122,18 @@ class ConnectionManager:
         self.SEND_TIMEOUT_RTT_MULTIPLE = 2.0
         self.SEND_TIMEOUT_CEILING_S = 180.0
         self.MAX_CONSECUTIVE_SEND_FAILURES = 10
+        # RTT visibility policy (2026-12-04). RTT used to be recorded in the
+        # log only at reap time (the "no PONG within ... rtt=..." line) and at
+        # DEBUG per PONG -- so a link that degraded for minutes before
+        # stalling left NO trace at the default level: the 2026-12-04 run
+        # reaped a client at rtt=17538ms with the only prior evidence being
+        # sender send-timeouts. These make the degradation itself visible:
+        # a WARNING on crossing into the degraded tier (repeat at most every
+        # RTT_WARN_INTERVAL_S while degraded), an INFO on recovery.
+        self.RTT_DEGRADED_MS = 3000.0
+        self.RTT_WARN_INTERVAL_S = 60.0
+        self._rtt_degraded: Dict[str, bool] = {}
+        self._last_rtt_warn_ts: Dict[str, float] = {}
         # Reap-deadline policy (2026-10-31). See _pong_deadline_for.
         #   _ping_single_client used a FLAT ping_interval + pong_timeout
         #   (125s) reap deadline. Over a 50-80s-RTT tunnel one PING/PONG
@@ -311,6 +323,9 @@ class ConnectionManager:
         self.client_id_to_user_role.pop(client_id, None)
         self.last_pong_received_time.pop(client_id, None)
         self.client_latencies.pop(client_id, None)
+        # Drop RTT-visibility state so a reconnect re-evaluates its tier.
+        self._rtt_degraded.pop(client_id, None)
+        self._last_rtt_warn_ts.pop(client_id, None)
         # Drop the locked payload-size choice so a reconnect re-evaluates.
         self._adaptive_payload_choice.pop(client_id, None)
         # Reset the "has-a-real-PONG" marker so the next session starts in
@@ -514,8 +529,14 @@ class ConnectionManager:
                                     # First drop of a streak at WARNING; the rest at
                                     # DEBUG so a slow client does not spam one
                                     # WARNING per dropped frame (70 in one run).
+                                    # rtt= rides along so a degrading link is
+                                    # visible at the FIRST send timeout, minutes
+                                    # before any reap line (2026-12-04 run: the
+                                    # first timeout preceded the reap by ~5min
+                                    # and carried no RTT evidence).
                                     logger.warning(
                                         f"[Sender {client_id}] Timeout or error sending high-priority msg: {repr(e)}. "
+                                        f"rtt={self.client_latencies.get(client_id)}ms. "
                                         f"Dropping message (further drops in this streak logged at debug)."
                                     )
                                 else:
@@ -591,6 +612,7 @@ class ConnectionManager:
                                 if self._csf[client_id] == 1:
                                     logger.warning(
                                         f"[Sender {client_id}] Timeout or error sending low-priority msg: {repr(e)}. "
+                                        f"rtt={self.client_latencies.get(client_id)}ms. "
                                         f"Dropping message (further drops in this streak logged at debug)."
                                     )
                                 else:
@@ -806,6 +828,37 @@ class ConnectionManager:
         """Update tracked latency for adaptive behavior."""
         if client_id in self.active_connections:
             self.client_latencies[client_id] = rtt_ms
+            # RTT-transition visibility (see __init__ policy block): log the
+            # degradation when it starts, not only when the reaper eventually
+            # fires, so a degrading tunnel link has a trace in the log.
+            degraded = rtt_ms >= self.RTT_DEGRADED_MS
+            was_degraded = self._rtt_degraded.get(client_id, False)
+            now = time.time()
+            if degraded and not was_degraded:
+                logger.warning(
+                    f"[WS-RTT] {client_id} link degraded: rtt={rtt_ms:.0f}ms "
+                    f"(>= {self.RTT_DEGRADED_MS:.0f}ms). Send/reap budgets widen "
+                    f"and per-feed frame rate drops to the extreme tier for "
+                    f"this client; if the link then stalls the reaper fires "
+                    f"at the RTT-scaled deadline."
+                )
+                self._rtt_degraded[client_id] = True
+                self._last_rtt_warn_ts[client_id] = now
+            elif degraded and was_degraded:
+                last = self._last_rtt_warn_ts.get(client_id, 0.0)
+                if now - last >= self.RTT_WARN_INTERVAL_S:
+                    logger.warning(
+                        f"[WS-RTT] {client_id} link still degraded: rtt={rtt_ms:.0f}ms "
+                        f"({now - last:.0f}s since the last degraded log)."
+                    )
+                    self._last_rtt_warn_ts[client_id] = now
+            elif was_degraded and not degraded:
+                logger.info(
+                    f"[WS-RTT] {client_id} link recovered: rtt={rtt_ms:.0f}ms "
+                    f"back under {self.RTT_DEGRADED_MS:.0f}ms."
+                )
+                self._rtt_degraded[client_id] = False
+                self._last_rtt_warn_ts.pop(client_id, None)
             # Mark the client as having a real PONG-derived sample so the
             # adaptive broadcast will lock its payload-size decision on the
             # next frame. Before the first PONG lands we conservatively pick
@@ -1352,6 +1405,7 @@ class ConnectionManager:
             self.client_id_to_feeds, self.client_id_to_user_role, self._client_locks,
             self._low_drops, self._last_frame_ts, self._throttled_skips,
             self._adaptive_payload_choice, self._csf,
+            self._rtt_degraded, self._last_rtt_warn_ts,
         ):
             mapping.clear()
         self._sampled_rtt_clients.clear()
