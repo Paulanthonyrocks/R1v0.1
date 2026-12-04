@@ -21,8 +21,7 @@ class TestTrackerLogic:
                     "appearance_weight": 0.3
                 }
             },
-            "performance": {"gpu_acceleration": False},
-            "roi_processing": {"enabled": False}
+            "performance": {"gpu_acceleration": False}
         }
         # Mock dependencies to avoid loading models
         with patch("app.core.core_module.YOLO"), \
