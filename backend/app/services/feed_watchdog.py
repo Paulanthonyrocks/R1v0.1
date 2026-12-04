@@ -79,6 +79,11 @@ class FeedWatchdog:
                         else:
                             logger.debug(f"Watchdog: Feed {feed_id} is in backoff until {next_restart_time[feed_id]}")
 
+                # Re-check the stop flag immediately before acting: SIGINT can
+                # land mid-iteration after the check at the top of the loop,
+                # and a restart issued then respawns feeds during shutdown.
+                if self._stop_flag:
+                    break
                 for feed_id in feeds_to_restart:
                     try:
                         logger.info(f"Watchdog: Restarting video feed: {feed_id}")
@@ -150,6 +155,8 @@ class FeedWatchdog:
                         else:
                             logger.debug(f"Watchdog: Worker {wid} is in backoff until {worker_next_restart_time[wid]}")
 
+                    if self._stop_flag:
+                        break
                     if workers_to_respawn:
                         try:
                             logger.info(f"Watchdog: Respawning dead inference workers: {workers_to_respawn}")

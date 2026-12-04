@@ -586,6 +586,11 @@ class FeedManager:
 
     async def _update_pipeline_pressure(self):
         """Updates the global pressure signal based on inference input queue depths."""
+        # Redis-outage log throttle (same rationale as RedisStreamQueue.qsize):
+        # this loop polls Redis every cycle, so a dead Redis must not produce
+        # an ERROR per iteration. First failure + one line/min with the count.
+        pressure_err_count = 0
+        pressure_err_last_log = 0.0
         while not self._stop_reader_flag:
             try:
                 total_depth = sum(
@@ -608,7 +613,14 @@ class FeedManager:
                 
                 await asyncio.sleep(0.5)
             except Exception as e:
-                logger.error(f"Error updating pipeline pressure: {e}")
+                pressure_err_count += 1
+                now = time.time()
+                if now - pressure_err_last_log >= 60.0:
+                    pressure_err_last_log = now
+                    logger.error(
+                        f"Error updating pipeline pressure: {e} "
+                        f"({pressure_err_count} consecutive failures, throttled to 1/min)"
+                    )
                 await asyncio.sleep(1.0)
 
     async def _read_db_queue(self):
@@ -1589,6 +1601,13 @@ class FeedManager:
                 logger.error(f"Failed to halt feed {feed_id} after worker quarantine: {e}")
 
     async def restart_feed(self, feed_id: str):
+        # Respawn-after-shutdown guard: the watchdog can request a restart in
+        # the same instant SIGINT/SIGTERM lands (observed 2026-12-04 17:15:19,
+        # 1s after the tree-wide stop). Never (re)start feeds while shutting
+        # down -- on a slower host this is a respawn-after-shutdown race.
+        if self._is_shutting_down:
+            logger.info(f"Restart requested for: '{feed_id}' ignored -- manager is shutting down.")
+            return
         logger.info(f"Restart requested for: '{feed_id}'")
         async with self._get_feed_lock(feed_id):
             try:

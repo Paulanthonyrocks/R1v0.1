@@ -282,7 +282,16 @@ class RedisStreamQueue:
         self.group_name = group_name
         self.consumer_id = consumer_id or f"worker_{os.getpid()}"
         self.maxlen = maxlen
-        
+
+        # Redis-outage log throttle. qsize() is polled by the pressure /
+        # scaling loops; without this, a dead Redis produced one ERROR per
+        # call (observed 2026-12-04: 151 ERROR lines over 20 min from a
+        # zombie app). First failure logs at ERROR, then one line per
+        # minute with the running count, plus a single recovery line.
+        self._redis_err_count = 0
+        self._redis_err_last_log = 0.0
+        self._redis_was_down = False
+
         # Ensure group is created
         self._ensure_group()
         logger.info(f"Initialized RedisStreamQueue '{name}' (Group: {group_name}, Consumer: {self.consumer_id}, Maxlen: {maxlen})")
@@ -454,6 +463,14 @@ class RedisStreamQueue:
         """
         try:
             groups = self.redis.xinfo_groups(self.key)
+            if self._redis_was_down:
+                logger.info(
+                    f"Redis connection for {self.key} recovered after "
+                    f"{self._redis_err_count} failed call(s)."
+                )
+                self._redis_was_down = False
+                self._redis_err_count = 0
+                self._redis_err_last_log = 0.0
             for group in groups:
                 if group['name'] == self.group_name:
                     # 'lag' is available in Redis 7.0+. It represents messages not yet delivered to the group.
@@ -464,7 +481,21 @@ class RedisStreamQueue:
             # If the group isn't found, fall back to total stream length as a coarse estimate.
             return self.redis.xlen(self.key)
         except Exception as e:
-            logger.error(f"Error getting stream group info for {self.key}: {e}")
+            self._redis_err_count += 1
+            now = time.time()
+            if not self._redis_was_down:
+                self._redis_was_down = True
+                self._redis_err_last_log = now
+                logger.error(
+                    f"Redis unavailable for {self.key} (qsize): {e}. "
+                    f"Further errors throttled to 1/min with running count; recovery will be logged."
+                )
+            elif now - self._redis_err_last_log >= 60.0:
+                self._redis_err_last_log = now
+                logger.error(
+                    f"Redis still unavailable for {self.key} (qsize): {e} "
+                    f"({self._redis_err_count} consecutive failures)"
+                )
             # Fallback to xlen if xinfo_groups fails (e.g. older Redis version)
             try:
                 return self.redis.xlen(self.key)
