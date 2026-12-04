@@ -99,11 +99,18 @@ class GlobalReIDManager:
         self.gallery_matrix: Optional[np.ndarray] = None 
         
         self.db_manager = None
-        self.load_state()
+        # One-shot warm-start flag. The DB -> gallery edge exists at worker
+        # STARTUP only (AD re-decomposition, identity-store DP: breaks the
+        # identity<->persistence design cycle). Runtime gallery state moves
+        # one-way: gallery -> db_writes (persist) and Redis pub/sub ->
+        # gallery (sync). A full re-pull mid-run would replace live identity
+        # state with a stale snapshot.
+        self._warm_started = False
+        self._load_from_pickle()
 
     def set_db_manager(self, db_manager):
         self.db_manager = db_manager
-        if not self.gallery_ids:
+        if not self._warm_started and not self.gallery_ids:
             self.load_state()
 
     def _persist_reid_identity(self, global_id: str, embeddings: Any, metadata: Dict, last_seen: float):
@@ -172,38 +179,63 @@ class GlobalReIDManager:
         except Exception as e:
             logger.error(f"Failed to save ReID state: {e}")
 
-    def load_state(self):
-        if self.db_manager:
-            try:
-                identities = self.db_manager.get_recent_reid_identities(limit=self.max_gallery_size)
-                if identities:
-                    loaded_ids = []
-                    loaded_embs = []
-                    for idt in identities:
-                        gid = idt["global_id"]
-                        emb_bytes = idt["embeddings"]
-                        if not emb_bytes: continue
-                        
-                        embedding = self._normalize(np.frombuffer(emb_bytes, dtype=np.float32))
-                        # Skip embeddings with mismatched dimension (old 64-dim vs new 128-dim)
-                        if embedding.shape[0] != 128:
-                            continue
-                        loaded_ids.append(gid)
-                        loaded_embs.append(embedding)
-                        
-                        with self._lock:
-                            self.metadata_store[gid] = idt["metadata"]
-                            self.metadata_store[gid]["last_seen"] = idt["last_seen"]
-                    
-                    if loaded_ids:
-                        with self._lock:
-                            self.gallery_ids = loaded_ids
-                            self.gallery_matrix = np.vstack(loaded_embs)
-                        logger.info(f"ReID state loaded from Database. Total IDs: {len(self.gallery_ids)}")
-                        return
-            except Exception as e:
-                logger.error(f"Failed to load ReID state from DB: {e}")
+    def load_state(self) -> None:
+        """One-shot gallery warm-start (STARTUP ONLY -- see __init__).
 
+        The DB -> gallery pull happens exactly once per process. A second
+        call is refused rather than silently retried: replacing live
+        identity state with a stale snapshot is the identity<->persistence
+        cycle the AD re-decomposition removed.
+        """
+        if self._warm_started:
+            logger.error(
+                "ReID warm-start REFUSED: gallery already warm-started once "
+                "this process; refusing to replace live identity state with a "
+                "stale snapshot (the DB -> gallery edge is startup-only)."
+            )
+            return
+        self._warm_started = True
+        if self._load_from_db():
+            return
+        self._load_from_pickle()
+
+    def _load_from_db(self) -> bool:
+        """Startup pull of the gallery from the DB. Returns True on load."""
+        if not self.db_manager:
+            return False
+        try:
+            identities = self.db_manager.get_recent_reid_identities(limit=self.max_gallery_size)
+            if identities:
+                loaded_ids = []
+                loaded_embs = []
+                for idt in identities:
+                    gid = idt["global_id"]
+                    emb_bytes = idt["embeddings"]
+                    if not emb_bytes: continue
+
+                    embedding = self._normalize(np.frombuffer(emb_bytes, dtype=np.float32))
+                    # Skip embeddings with mismatched dimension (old 64-dim vs new 128-dim)
+                    if embedding.shape[0] != 128:
+                        continue
+                    loaded_ids.append(gid)
+                    loaded_embs.append(embedding)
+
+                    with self._lock:
+                        self.metadata_store[gid] = idt["metadata"]
+                        self.metadata_store[gid]["last_seen"] = idt["last_seen"]
+
+                if loaded_ids:
+                    with self._lock:
+                        self.gallery_ids = loaded_ids
+                        self.gallery_matrix = np.vstack(loaded_embs)
+                    logger.info(f"ReID state loaded from Database. Total IDs: {len(self.gallery_ids)}")
+                    return True
+        except Exception as e:
+            logger.error(f"Failed to load ReID state from DB: {e}")
+        return False
+
+    def _load_from_pickle(self) -> None:
+        """Pickle gallery snapshot (startup default / fallback path)."""
         if not os.path.exists(self.persistence_path):
             return
 

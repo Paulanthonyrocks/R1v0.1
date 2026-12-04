@@ -254,16 +254,25 @@ def _write_mask_sidecar(snapshot_path: str, core, config, snapshot_meta: Optiona
             "boxes": boxes,
             "source": "inference_worker.vehicle_data",
             "frame_dims": list(frame_dims) if frame_dims else None,
-            # Honest provenance. The snapshot is written by the INGESTION
-            # worker from the frame it last decoded, while these boxes come
-            # from the inference worker's most recent detection -- usually the
-            # same frame, but not guaranteed. A box that lands slightly off
-            # still errs toward masking a wider region, never a narrower one.
-            "frame_alignment": "approximate",
-            # Frame-index provenance for the image/box drift: the snapshot
-            # image is ingestion's last decoded frame (snapshot_frame_index),
-            # these boxes are this worker's last processed frame
-            # (sidecar_frame_index) -- under backlog the two diverge.
+            # Honest provenance. The snapshot image is written by the
+            # INGESTION worker from a frame the kernel published as
+            # processed (kernel:last_processed:<feed_id> -- see
+            # _select_snapshot_frame), and these boxes are this worker's
+            # live tracks: "exact" means both indices are the SAME frame.
+            # The residual "approximate" case is a predict-only frame:
+            # the tracker is time-advanced to the snapshot frame, so the
+            # boxes are its positions, not the last detection's. A box
+            # that lands slightly off still errs toward masking a wider
+            # region, never a narrower one.
+            "frame_alignment": (
+                "exact"
+                if (snapshot_meta or {}).get("frame_index")
+                == _LAST_FRAME_IDX_BY_FEED.get(getattr(core, "feed_id", None) or "")
+                else "approximate"
+            ),
+            # Frame-index provenance: the image's frame index vs the
+            # frame these boxes were derived from (equal in the normal
+            # case; recorded so any drift is visible, never silent).
             "snapshot_frame_index": (snapshot_meta or {}).get("frame_index"),
             "sidecar_frame_index": _LAST_FRAME_IDX_BY_FEED.get(getattr(core, "feed_id", None) or ""),
             "written_at": time.time(),
@@ -301,6 +310,15 @@ _COL_TOTAL_BY_FEED: Dict[str, int] = {}
 _COL_LAST_FIRE_BY_FEED: Dict[str, float] = {}
 # Last processed frame index per feed (snapshot sidecar provenance).
 _LAST_FRAME_IDX_BY_FEED: Dict[str, int] = {}
+# Throttle state for publishing the processed-frame frontier above. The
+# frontier is the SNAPSHOT PROVENANCE AUTHORITY: the ingestion worker
+# saves incident snapshots only from frames at or behind it (see
+# _select_snapshot_frame in ingestion_worker), so the privacy-mask
+# sidecar's boxes provably describe the saved image. The value only moves
+# forward; publishing is bounded to _LAST_IDX_PUB_INTERVAL_S per feed.
+_LAST_IDX_PUB_TS_BY_FEED: Dict[str, float] = {}
+_LAST_IDX_PUB_INTERVAL_S = 0.25
+KERNEL_LAST_PROCESSED_KEY = "kernel:last_processed:{feed_id}"
 
 
 def _forward_frame(central_output_queue, meta: Dict, metrics_obj, worker_id: int) -> None:
@@ -538,6 +556,12 @@ def inference_worker(
     core_modules: Dict[str, CoreModule] = {}
     traffic_monitors: Dict[str, TrafficMonitor] = {}
     pending_configs: Dict[str, Dict] = {}
+    # Per-feed last applied config_version from the command/config plane
+    # (feed_manager.update_feed_config -> _send_config_to_workers). The
+    # control->data write is a declared ordered protocol: a push with a
+    # version <= the last applied one is a duplicate or stale replay and is
+    # dropped instead of re-applying live parameter mutations.
+    _applied_cfg_version: Dict[str, int] = {}
     metrics_map: Dict[str, WorkerMetrics] = {}
     # Scene-motion adaptive skip state: last DETECTED frame's downscaled
     # grayscale per feed (reference for the motion diff). One entry per
@@ -816,6 +840,25 @@ def inference_worker(
                 data = cmd.get("data", {})
                 feed_id_cmd = data.get("feed_id") or cmd.get("feed_id")
                 if feed_id_cmd:
+                    # Version gate: apply strictly in order, drop
+                    # duplicates/stale replays. A fresh (re)spawned worker
+                    # starts at 0, so the first push always applies.
+                    version = cmd.get("config_version")
+                    if version is not None:
+                        try:
+                            version = int(version)
+                        except (TypeError, ValueError):
+                            version = None
+                    if version is not None:
+                        last_applied = _applied_cfg_version.get(feed_id_cmd, 0)
+                        if version <= last_applied:
+                            logger.debug(
+                                f"[Worker {worker_id}] stale config_update "
+                                f"v{version} for {feed_id_cmd} (applied "
+                                f"v{last_applied}); ignoring."
+                            )
+                            return
+                        _applied_cfg_version[feed_id_cmd] = version
                     if feed_id_cmd not in core_modules:
                         pending_configs.setdefault(feed_id_cmd, {}).update(data)
                     else:
@@ -1058,6 +1101,7 @@ def inference_worker(
                             del core_modules[feed_id]
                         traffic_monitors.pop(feed_id, None)
                         pending_configs.pop(feed_id, None)
+                        _applied_cfg_version.pop(feed_id, None)
                         metrics_map.pop(feed_id, None)
                         _last_motion_gray.pop(feed_id, None)
                         # Per-feed module-global telemetry/analyzer state, so a
@@ -1068,7 +1112,7 @@ def inference_worker(
                                    _TG_LAST_FIRE_BY_FEED, _BE_STATE_BY_FEED,
                                    _BE_TOTAL_BY_FEED, _BE_LAST_BY_FEED,
                                    _COL_TOTAL_BY_FEED, _COL_LAST_FIRE_BY_FEED,
-                                   _LAST_FRAME_IDX_BY_FEED):
+                                   _LAST_FRAME_IDX_BY_FEED, _LAST_IDX_PUB_TS_BY_FEED):
                             _d.pop(feed_id, None)
                         if msg_id and hasattr(slot_q_ref, "ack"):
                             slot_q_ref.ack(msg_id)
@@ -1348,6 +1392,24 @@ def inference_worker(
 
                     _stage_totals["shm_read_decode"] += time.perf_counter() - _t0
                     _LAST_FRAME_IDX_BY_FEED[feed_id] = frame_index
+                    # Publish the processed-frame frontier (throttled) as the
+                    # snapshot provenance authority. Best-effort: a Redis
+                    # failure only degrades snapshot alignment to the honest
+                    # fallback path in ingestion_worker._select_snapshot_frame.
+                    _pub_now = time.time()
+                    if _pub_now - _LAST_IDX_PUB_TS_BY_FEED.get(feed_id, 0.0) >= _LAST_IDX_PUB_INTERVAL_S:
+                        _LAST_IDX_PUB_TS_BY_FEED[feed_id] = _pub_now
+                        try:
+                            redis_client.set(
+                                KERNEL_LAST_PROCESSED_KEY.format(feed_id=feed_id),
+                                frame_index,
+                                ex=300,
+                            )
+                        except Exception as e:
+                            logger.debug(
+                                f"[Worker {worker_id}] last-processed publish failed "
+                                f"for {feed_id}: {e}"
+                            )
                     meta_entry = {
                         "msg_id": msg_id,
                         "slot_q": slot_q_ref,

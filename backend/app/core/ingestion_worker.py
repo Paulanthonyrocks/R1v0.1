@@ -7,7 +7,8 @@ import queue
 import signal
 import json
 import threading
-from typing import Dict, Any, Optional
+from collections import deque
+from typing import Dict, Any, Optional, Tuple
 from pathlib import Path
 
 from app.utils.video import FrameReader
@@ -16,6 +17,46 @@ from .worker_utils import WorkerMetrics
 from app.config import set_config_instance
 
 logger = logging.getLogger("Ingestion")
+
+
+# How many recently-PUBLISHED frames to retain for snapshot alignment.
+# Snapshots are rare (operator/incident driven), so a tiny ring is ample;
+# it only has to cover the frames between the kernel's last publish and
+# the snapshot request.
+SNAPSHOT_FRAME_HISTORY = 4
+
+
+def _select_snapshot_frame(
+    recent_frames: "deque",
+    kernel_last_index: Optional[int],
+) -> Tuple[Optional[Tuple[int, bytes, Optional[str]]], bool]:
+    """Pick the frame an incident snapshot should be saved from.
+
+    Snapshot provenance authority = the inference worker's processed-frame
+    frontier (``kernel:last_processed:<feed_id>`` in Redis, published by
+    inference_worker as it reads frames). The snapshot image must be a
+    frame the kernel has ALREADY READ, otherwise the privacy-mask sidecar
+    pairs boxes from frame j with an image from frame i > j -- silently
+    misaligned evidence under backlog (the old behavior: the sidecar
+    recorded "frame_alignment: approximate" and drifted undetected).
+
+    Returns ``(frame_entry, authoritative)`` where frame_entry is
+    ``(frame_index, jpeg_bytes, format)``:
+      - authoritative=True  -> chosen frame is behind the kernel frontier
+                               (boxes provably describe THIS image's frame)
+      - authoritative=False -> frontier unknown (Redis miss / worker dead)
+                               or nothing published behind it; caller falls
+                               back to the newest published frame and the
+                               sidecar marks the drift honestly.
+    """
+    if not recent_frames:
+        return None, False
+    if kernel_last_index is None:
+        return recent_frames[-1], False
+    for frame in reversed(recent_frames):
+        if frame[0] <= kernel_last_index:
+            return frame, True
+    return recent_frames[-1], False
 
 
 def ingestion_worker(
@@ -348,6 +389,12 @@ def ingestion_worker(
     last_frame_index = None
     last_frame_format: Optional[str] = None
     shm_ref = None
+    # Recently PUBLISHED frames (index, bytes, format), appended only after
+    # the frame successfully reaches a worker. Snapshot requests pick from
+    # this ring using the kernel's published processed frontier, so the
+    # saved image is always a frame the kernel read (see
+    # _select_snapshot_frame).
+    recent_frames: "deque" = deque(maxlen=SNAPSHOT_FRAME_HISTORY)
 
     def handle_command(cmd: Dict[str, Any]) -> None:
         cmd_type = cmd.get("type")
@@ -363,11 +410,50 @@ def ingestion_worker(
             logger.warning(f"[{feed_id}] save_snapshot requested but no frame available")
             return
 
-        # Capture current frame and format to avoid race conditions with the main loop
-        snapshot_bytes = last_frame_bytes
-        snapshot_format = last_frame_format
+        # Snapshot provenance (AD fix: single authority for the evidence FR):
+        # the saved image must be a frame the inference worker has ALREADY
+        # read, so the privacy-mask sidecar (written by that worker against
+        # its live tracks) provably describes THIS image. The kernel
+        # publishes its processed-frame frontier to Redis; we align the
+        # choice to it. Under backlog the newest decoded frame runs ahead
+        # of the kernel, and pairing its boxes with that image is exactly
+        # the silent image/box drift this removes.
+        kernel_last_index: Optional[int] = None
+        try:
+            if redis_client is not None:
+                raw = redis_client.get(f"kernel:last_processed:{feed_id}")
+                kernel_last_index = int(raw) if raw else None
+        except Exception:
+            kernel_last_index = None
 
-        def save_snapshot_async(bytes_data: bytes, fmt: Optional[str], snap_dir: Path):
+        chosen, authoritative = _select_snapshot_frame(recent_frames, kernel_last_index)
+        if chosen is not None:
+            snapshot_bytes = chosen[1]
+            snapshot_format = chosen[2]
+            snapshot_frame_index = chosen[0]
+        else:
+            # Nothing published retained (cold start): fall back to the
+            # newest decoded frame, flagged non-authoritative below.
+            snapshot_bytes = last_frame_bytes
+            snapshot_format = last_frame_format
+            snapshot_frame_index = last_frame_index
+            authoritative = False
+
+        if not authoritative:
+            logger.warning(
+                f"[{feed_id}] Snapshot NOT aligned to the kernel's processed "
+                f"frontier (kernel_idx={kernel_last_index}, published="
+                f"{[f[0] for f in recent_frames]}); saving frame "
+                f"{snapshot_frame_index} -- the sidecar will mark the drift."
+            )
+
+        def save_snapshot_async(
+            bytes_data: bytes,
+            fmt: Optional[str],
+            snap_dir: Path,
+            frame_idx: Optional[int],
+            frame_authoritative: bool,
+        ):
             try:
                 snap_dir.mkdir(parents=True, exist_ok=True)
 
@@ -388,23 +474,35 @@ def ingestion_worker(
                             "type": "snapshot_saved",
                             "incident_id": incident_id,
                             "snapshot_path": str(snap_path),
-                            # Provenance for the image/box drift: the frame
-                            # index this snapshot image came from (the sidecar
-                            # boxes come from the inference worker's last
-                            # processed frame, tracked separately).
-                            "frame_index": last_frame_index,
+                            # Provenance authority: the frame index the saved
+                            # image actually is. The inference worker pairs the
+                            # privacy-mask sidecar boxes with THIS index (its
+                            # own processed frontier) and records both, so any
+                            # residual drift is visible instead of silent.
+                            "frame_index": frame_idx,
+                            "frame_aligned_to_kernel": frame_authoritative,
                         },
                     ),
                     critical=True,
                 )
             except Exception as e:
                 logger.error(f"[{feed_id}] Async snapshot save failed: {e}")
-        
+
         # Offload disk I/O to a background thread, passing the captured frame data and destination
         from app.config import get_current_config
         cfg = get_current_config()
         snap_dir = Path(cfg.snapshots_dir)
-        threading.Thread(target=save_snapshot_async, args=(snapshot_bytes, snapshot_format, snap_dir), daemon=True).start()
+        threading.Thread(
+            target=save_snapshot_async,
+            args=(
+                snapshot_bytes,
+                snapshot_format,
+                snap_dir,
+                snapshot_frame_index,
+                authoritative,
+            ),
+            daemon=True,
+        ).start()
 
     try:
         while True:
@@ -689,6 +787,12 @@ def ingestion_worker(
                             raise queue.Full
                         metrics.mark_frame()  # increments frames_processed AND records rolling fps
                         shm_ref = None  # Ownership transferred; guard against double-release
+                        # Retain for snapshot provenance alignment. Only frames
+                        # that actually reached a worker are eligible snapshot
+                        # images (see _select_snapshot_frame).
+                        recent_frames.append(
+                            (frame_index, last_frame_bytes, last_frame_format)
+                        )
                     except queue.Full:
                         # Queue is full — release the SHM slot we just acquired
                         frame_buffer.release(shm_ref)

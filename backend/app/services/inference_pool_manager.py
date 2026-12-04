@@ -73,6 +73,37 @@ class InferencePoolManager:
         # workers are never respawned and never receive feed routing; their
         # slots are orphaned so scale_pool can rebalance them to survivors.
         self._quarantined_workers: set = set()
+        # Published topology snapshot: every mutation below refreshes this
+        # dict, and feed routing reads it as ONE consistent value. Reading
+        # the live manager internals (pool_size / slot_to_worker /
+        # quarantined_workers) across a quarantine or scale pass can mix a
+        # stale slot owner with a fresh quarantine set and route a feed
+        # into a dead slot -- the state the snapshot exists to prevent.
+        self._topology: Dict[str, Any] = {}
+        self._refresh_topology()
+
+    def _refresh_topology(self) -> None:
+        """Publish an immutable snapshot of pool topology.
+
+        Callers (feed_manager._launch_worker) consume this single snapshot
+        instead of three live property reads that can straddle a state
+        transition (spawn / quarantine / scale).
+        """
+        self._topology = {
+            "pool_size": len(self._inference_pool),
+            "slot_to_worker": dict(self._slot_to_worker),
+            "quarantined_workers": set(self._quarantined_workers),
+            "gpu_mode": self._gpu_mode,
+            "num_gpus": self._num_gpus,
+        }
+
+    @property
+    def topology(self) -> Dict[str, Any]:
+        """Copy-on-read topology snapshot (see _refresh_topology)."""
+        snap = dict(self._topology)
+        snap["slot_to_worker"] = dict(snap.get("slot_to_worker", {}))
+        snap["quarantined_workers"] = set(snap.get("quarantined_workers", set()))
+        return snap
 
     @property
     def quarantined_workers(self) -> set:
@@ -102,6 +133,7 @@ class InferencePoolManager:
             f"QUARANTINED InferenceWorker-{worker_id}: {reason}. "
             f"Pool is now {len(self._inference_pool)} workers; released slots {slots}."
         )
+        self._refresh_topology()
         return slots
 
     def spawn_worker(self, worker_id: int):
@@ -186,6 +218,7 @@ class InferencePoolManager:
             os.environ.pop("R1_PHYSICAL_GPU_ID", None)
         p.start()
         self._inference_pool[worker_id] = p
+        self._refresh_topology()
         logger.info(f"Launched InferenceWorker-{worker_id} handling slots {slots}")
 
         # Brief liveness check after spawn
@@ -309,6 +342,7 @@ class InferencePoolManager:
                 self._inference_command_queues.pop(wid, None)
                 self.spawn_worker(wid)
 
+        self._refresh_topology()
 
     def stop_pool(self):
         """Terminates all workers in the pool."""
@@ -316,6 +350,7 @@ class InferencePoolManager:
             p = self._inference_pool.pop(wid)
             p.terminate()
             self._inference_command_queues.pop(wid, None)
+        self._refresh_topology()
         logger.info("Inference worker pool stopped.")
 
     def cleanup(self):
@@ -328,6 +363,7 @@ class InferencePoolManager:
                     p.kill()
         self._inference_pool.clear()
         self._inference_command_queues.clear()
+        self._refresh_topology()
         logger.info("Inference pool cleaned up.")
 
     @property

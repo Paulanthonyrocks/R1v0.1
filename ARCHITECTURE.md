@@ -79,3 +79,82 @@ Routing optimization internals, TrafficSignalService side effects (does it write
 5. ReID: F-live (worker DB warm start), F1 (worker shutdown), F2 (feed_manager skip — later found inert), F3 (dim guard), F4 (dead code deleted)
 
 Live A/B for #1/#2/#3/#5: **next restart's logs** — expect `Started DatabaseWriter process`, `ReID state loaded from Database. Total IDs: N` (N>0 if registrations persisted), clean shutdown (all stages log themselves), console.log heartbeats ~15000/feed over the hour.
+
+## Design Decomposition — Axiomatic Design (Suh), 2026-12-04 analysis
+
+The repo carries no formal FR document; the FRs below are derived from the implemented
+system. Constraint check first (constraints stay OUT of the matrix — a common AD error):
+retention 7-day/1.5 GB, tunnel fail-closed auth, privacy blur on export, ReID TTL
+14400s, pool=4 on 2xT4, stream 640x480, target 5 fps are CONSTRAINTS (C), not FRs.
+
+### Functional requirements (system level, derived)
+
+- FR1 ingest feeds (RTSP/file/looped), per-feed lifecycle, no SHM starvation
+- FR2 analyze each frame (detect → track → lane → speed → anomaly → OCR) at target FPS
+- FR3 cross-camera vehicle identity (ReID gallery), consistent across workers/restarts
+- FR4 KPIs + safety incidents (wrong-way, hard braking, congestion, VRU, tailgating) + evidence
+- FR5 persist vehicle/metric/incident/evidence state, bounded loss, retention caps
+- FR6 stream annotated frames + telemetry to dashboards under a constrained tunnel
+- FR7 REST control/query plane (feeds, incidents, vehicles, analytics) + auth/health
+- FR8 availability: quarantine/respawn, bounded shutdown, pressure-driven scale
+
+### As-coded design matrix (rows=FR, cols=DP grouped by module): COUPLED, NOT TRIANGULAR
+
+Modules as DPs: DP1 ingestion+SHM · DP2 inference pool+kernel · DP3 reid gallery ·
+DP4 result processor/analytics · DP5 db writer+sqlite · DP6 stream/broadcaster/CM ·
+DP7 fastapi routers · DP8 feedmanager orchestrator. Computed (not eyeballed):
+15 above-diagonal entries, and the FR→DP dependency digraph is CYCLIC with 14 mutual
+pairs — no DP reordering at all can triangularise it ( Independence Axiom violated).
+Pipeline-only slice (FR1-6 × DP1-6) is still cyclic on 4 pairs: feed↔pool
+(_launch_worker reads live pool state + pressure gates decode), kernel↔gallery
+(match_or_register in the per-frame loop), identity↔persistence (DB warm-start +
+prune write-back), incidents↔persistence (FK/evidence).
+
+Operational mitigations that exist today (control/bounded-loss, NOT decoupling —
+each is a cost, not a fix): pressure valve as measured PV
+(ingestion_worker.py:460), drop-on-Full db writes (core_module.py:1329),
+RTT-locked payload tiers (connection_manager.py:1104), sole-consumer db_writes.
+
+### Re-decomposition (the zigzag): 9 FR/DP pairs — STRICTLY LOWER TRIANGULAR
+
+Implement top→bottom; every FR_i depends only on DPs ≤ i:
+
+     DP0 command/config plane   (routers:feeds+config, tunnel auth, middleware)  — ordered FIRST
+     DP1 supervision/topology   (feed_manager core: registry, pool policy, watchdog, lifespan)
+     DP2 frame transport         (ingestion + SHM + pressure valve + stop keys)
+     DP3 detection/tracking kernel (core_module: detect→fuse→track→lane→speed/anomaly→OCR)
+     DP4 persistence store       (db_writes protocol+schema, SQLite writer, retention/privacy)
+     DP5 identity store          (reid gallery protocol, Redis sync, TTL/prune — built on DP4)
+     DP6 streaming               (result_processor + broadcaster + ConnectionManager + ws + frontend)
+     DP7 analytics & incidents   (EMA registry, KPI loop, incident manager, safety monitors)
+     DP8 query plane             (vehicles/incidents/analysis read APIs)          — ordered LAST
+
+The per-frame kernel sub-tree (lane → detect → fusion → track → reid → speed → OCR →
+serialize) is ALREADY lower triangular as coded.
+
+### Fixes landed (2026-12-04) — each removes one coupling or makes one edge declared
+
+1. Snapshot provenance single authority. Kernel publishes its processed-frame
+   frontier (`kernel:last_processed:<feed>`, throttled 0.25s, inference_worker.py
+   next to _LAST_FRAME_IDX_BY_FEED); ingestion saves the newest PUBLISHED frame at
+   or behind it (ingestion_worker._select_snapshot_frame + 4-frame ring), sidecar
+   records frame_alignment exact/approximate and both indices (was silently
+   "approximate" always). Test: backend/tests/test_snapshot_provenance.py.
+2. Topology snapshot. InferencePoolManager._refresh_topology publishes pool_size /
+   slot_to_worker / quarantined on every spawn/quarantine/scale/stop;
+   _launch_worker makes its whole routing decision from ONE snapshot instead of
+   three live reads that can straddle a quarantine (feed_manager.py `topo`).
+3. Config-version protocol. Per-feed monotonic config_version (registry entry,
+   incremented on each live push) rides every config_update; workers apply in
+   version order and drop duplicates/stale replays (inference_worker
+   _applied_cfg_version; torn down on feed_ended). The control→data write is now a
+   declared, ordered, idempotent DP0 edge instead of unversioned in-place mutation.
+4. Startup-only identity warm-start. reid_manager.split into _load_from_db /
+   _load_from_pickle behind a one-shot flag: the DB→gallery pull happens exactly
+   once per process (constructor pickle path + set_db_manager DB path); runtime
+   calls are REFUSED with an error log, breaking the identity↔persistence cycle.
+
+Verification boundary: static source analysis (commit 54e71e3 + these uncommitted
+changes); python -m py_compile only — the local checkout has no venv/numpy/cv2/redis,
+so the full pytest suite + live-run behaviour must be verified on the Kaggle box
+(pull + restart) before these are considered proven at runtime.

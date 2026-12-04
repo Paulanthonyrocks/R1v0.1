@@ -1202,13 +1202,33 @@ class FeedManager:
                     FeedOperationalStatusEnum.RUNNING,
                     FeedOperationalStatusEnum.STARTING,
                 ]:
+                    # Monotonic per-feed config version. The command/config
+                    # plane (AD re-decomposition: the ordered-first DP) writes
+                    # kernel/transport parameters through a declared, ordered,
+                    # idempotent protocol instead of unversioned in-place
+                    # mutation; workers apply strictly in version order and
+                    # drop duplicates/stale replays (see inference_worker).
+                    entry["config_version"] = int(entry.get("config_version") or 0) + 1
                     await self._send_config_to_workers(feed_id, update_data)
 
         await self._broadcast_feed_update(feed_id)
 
     async def _send_config_to_workers(self, feed_id: str, config_data: Dict[str, Any]):
-        """Broadcast a config update to all inference workers."""
-        cmd = {"type": "config_update", "feed_id": feed_id, "data": config_data}
+        """Broadcast a config update to all inference workers.
+
+        Carries the feed's monotonic config_version so workers can apply
+        updates strictly in order and ignore duplicates/stale replays
+        (the cross-branch control->data write made explicit, per the AD
+        re-decomposition in ARCHITECTURE.md).
+        """
+        entry = self.process_registry.get(feed_id) or {}
+        version = int(entry.get("config_version") or 0)
+        cmd = {
+            "type": "config_update",
+            "feed_id": feed_id,
+            "data": config_data,
+            "config_version": version,
+        }
         sent_count = 0
         for worker_id, q in self.pool_manager._inference_command_queues.items():
             try:
@@ -1287,6 +1307,7 @@ class FeedManager:
                     "is_looped_feed": is_looped,
                     "config_info": feed_config,
                     "last_broadcast_time": 0.0,
+                    "config_version": 0,
                 }
 
                 from app.utils.geo_calibration import attach_geo_homography
@@ -1722,9 +1743,18 @@ class FeedManager:
         # and get batched together -> real GPU utilisation.
         with self._route_lock:
             configured_pool = self._resolve_pool_size()
-            pool_size = max(1, self.pool_manager.pool_size or configured_pool or 1)
+            # ONE published topology snapshot for the whole routing decision
+            # (AD re-decomposition, DP1 "supervision/topology"): live reads
+            # of pool_size / slot_to_worker / quarantined_workers can
+            # straddle a quarantine or scale pass, mix a stale slot owner
+            # with a fresh quarantine set, and route the feed into a slot
+            # with no live consumer. The snapshot is refreshed by the pool
+            # manager on every spawn/quarantine/scale/stop.
+            topo = self.pool_manager.topology
+            topo_slots = topo.get("slot_to_worker") or {}
+            pool_size = max(1, topo.get("pool_size") or configured_pool or 1)
             base_wid = self._feed_launch_seq % pool_size
-            quarantined = self.pool_manager.quarantined_workers
+            quarantined = topo.get("quarantined_workers") or set()
             # Quarantine guard: never route a feed to a quarantined worker or
             # to a slot owned by one -- that slot queue has no consumer, so
             # frames pile up until the SHM free pool exhausts and healthy
@@ -1739,7 +1769,7 @@ class FeedManager:
                     continue
                 cand_sub = self._per_worker_feed_count.get(candidate, 0)
                 cand_slot = (candidate + cand_sub * pool_size) % self.slot_count
-                owner = self.pool_manager.slot_to_worker.get(cand_slot, -1)
+                owner = topo_slots.get(cand_slot, -1)
                 if owner in quarantined or owner == -1:
                     continue
                 wid = candidate
@@ -1756,12 +1786,12 @@ class FeedManager:
                 # formula so the feed still starts (and fails visibly)
                 # instead of silently never launching.
                 live_slots = [
-                    s for s, owner in self.pool_manager.slot_to_worker.items()
+                    s for s, owner in topo_slots.items()
                     if owner not in quarantined
                 ]
                 if live_slots:
                     slot_id = min(live_slots)
-                    wid = self.pool_manager.slot_to_worker[slot_id]
+                    wid = topo_slots[slot_id]
                 else:
                     wid = base_wid
                     slot_id = (wid + self._per_worker_feed_count.get(wid, 0) * pool_size) % self.slot_count
