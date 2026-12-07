@@ -106,11 +106,21 @@ class GlobalReIDManager:
         # gallery (sync). A full re-pull mid-run would replace live identity
         # state with a stale snapshot.
         self._warm_started = False
-        self._load_from_pickle()
+        # Warm start is DEFERRED to the first trigger (set_db_manager, or the
+        # first match_or_register via _ensure_warm_started): DB first, pickle
+        # fallback, exactly once per process, source logged. Loading the pickle
+        # unconditionally here used to pre-populate gallery_ids, which made
+        # the DB pull in set_db_manager unreachable (its `not self.gallery_ids`
+        # guard never fired) -- two stores for one FR, one silently dead.
 
     def set_db_manager(self, db_manager):
         self.db_manager = db_manager
-        if not self._warm_started and not self.gallery_ids:
+        if not self._warm_started:
+            self.load_state()  # declared order: DB first, pickle fallback; one-shot
+
+    def _ensure_warm_started(self):
+        """Lazy one-shot warm start for processes that never got set_db_manager."""
+        if not self._warm_started:
             self.load_state()
 
     def _persist_reid_identity(self, global_id: str, embeddings: Any, metadata: Dict, last_seen: float):
@@ -327,6 +337,7 @@ class GlobalReIDManager:
     def match_or_register(self, feed_id: str, local_id: str, embedding: np.ndarray, metadata: dict, confidence: Optional[float] = None) -> str:
         embedding = self._normalize(embedding)
         now = time.time()
+        self._ensure_warm_started()
 
         # 0. In-memory local->global check FIRST (zero network).
         # This process already mapped this local_id this session, so we must
