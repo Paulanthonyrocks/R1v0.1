@@ -286,10 +286,10 @@ class RedisStreamQueue:
         # Redis-outage log throttle. qsize() is polled by the pressure /
         # scaling loops; without this, a dead Redis produced one ERROR per
         # call (observed 2026-12-04: 151 ERROR lines over 20 min from a
-        # zombie app). First failure logs at ERROR, then one line per
-        # minute with the running count, plus a single recovery line.
+        # zombie app). State-change-only logging: one ERROR on the first
+        # failure, DEBUG afterwards, one INFO on recovery carrying the
+        # total failure count.
         self._redis_err_count = 0
-        self._redis_err_last_log = 0.0
         self._redis_was_down = False
 
         # Ensure group is created
@@ -470,7 +470,6 @@ class RedisStreamQueue:
                 )
                 self._redis_was_down = False
                 self._redis_err_count = 0
-                self._redis_err_last_log = 0.0
             for group in groups:
                 if group['name'] == self.group_name:
                     # 'lag' is available in Redis 7.0+. It represents messages not yet delivered to the group.
@@ -482,17 +481,14 @@ class RedisStreamQueue:
             return self.redis.xlen(self.key)
         except Exception as e:
             self._redis_err_count += 1
-            now = time.time()
             if not self._redis_was_down:
                 self._redis_was_down = True
-                self._redis_err_last_log = now
                 logger.error(
                     f"Redis unavailable for {self.key} (qsize): {e}. "
-                    f"Further errors throttled to 1/min with running count; recovery will be logged."
+                    f"Further errors suppressed until recovery (total count logged then)."
                 )
-            elif now - self._redis_err_last_log >= 60.0:
-                self._redis_err_last_log = now
-                logger.error(
+            else:
+                logger.debug(
                     f"Redis still unavailable for {self.key} (qsize): {e} "
                     f"({self._redis_err_count} consecutive failures)"
                 )

@@ -481,7 +481,10 @@ class FeedManager:
         """Monitors queue depth and scales the worker pool dynamically."""
         # Wait until startup is complete before starting to scale
         await self._startup_ready.wait()
-        
+        # Redis-outage log throttle: one ERROR on first failure, DEBUG after,
+        # one INFO on recovery with the total count (state-change-only).
+        scaling_err_count = 0
+
         while not self._stop_reader_flag:
             if self._is_shutting_down:
                 break
@@ -498,6 +501,11 @@ class FeedManager:
                 total_depth = sum(
                     q.qsize() for q in self._inference_input_queues if hasattr(q, 'qsize')
                 )
+                if scaling_err_count:
+                    logger.info(
+                        f"Scaling monitor recovered after {scaling_err_count} failed iteration(s)."
+                    )
+                    scaling_err_count = 0
                 # Per-WORKER backlog, not per-slot. Dividing by slot_count (was 16)
                 # diluted the signal ~8x (3 feeds over 16 slots -> avg ~0.2, never
                 # tripping SCALE_UP_THRESHOLD). Dividing by live worker count makes
@@ -581,16 +589,25 @@ class FeedManager:
 
                 await asyncio.sleep(FeedManagerConstants.SCALE_COOLDOWN)
             except Exception as e:
-                logger.error(f"Error in scaling monitor: {e}")
+                scaling_err_count += 1
+                if scaling_err_count == 1:
+                    logger.error(
+                        f"Error in scaling monitor: {e}. "
+                        f"Further errors suppressed until recovery (total count logged then)."
+                    )
+                else:
+                    logger.debug(
+                        f"Error in scaling monitor: {e} ({scaling_err_count} consecutive failures)"
+                    )
                 await asyncio.sleep(5.0)
 
     async def _update_pipeline_pressure(self):
         """Updates the global pressure signal based on inference input queue depths."""
         # Redis-outage log throttle (same rationale as RedisStreamQueue.qsize):
         # this loop polls Redis every cycle, so a dead Redis must not produce
-        # an ERROR per iteration. First failure + one line/min with the count.
+        # an ERROR per iteration. State-change-only: one ERROR on first
+        # failure, DEBUG after, one INFO on recovery with the total count.
         pressure_err_count = 0
-        pressure_err_last_log = 0.0
         while not self._stop_reader_flag:
             try:
                 total_depth = sum(
@@ -610,16 +627,26 @@ class FeedManager:
                 pressure = min(1.0, avg_depth / max_backlog_threshold)
                 
                 self.pipeline_pressure.value = pressure
-                
+
+                if pressure_err_count:
+                    logger.info(
+                        f"Pipeline pressure updates recovered after "
+                        f"{pressure_err_count} failed attempt(s)."
+                    )
+                    pressure_err_count = 0
+
                 await asyncio.sleep(0.5)
             except Exception as e:
                 pressure_err_count += 1
-                now = time.time()
-                if now - pressure_err_last_log >= 60.0:
-                    pressure_err_last_log = now
+                if pressure_err_count == 1:
                     logger.error(
+                        f"Error updating pipeline pressure: {e}. "
+                        f"Further errors suppressed until recovery (total count logged then)."
+                    )
+                else:
+                    logger.debug(
                         f"Error updating pipeline pressure: {e} "
-                        f"({pressure_err_count} consecutive failures, throttled to 1/min)"
+                        f"({pressure_err_count} consecutive failures)"
                     )
                 await asyncio.sleep(1.0)
 
