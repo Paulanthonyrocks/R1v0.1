@@ -5,7 +5,7 @@ import queue
 import os
 import redis
 from typing import Any, Optional, Tuple, Union, Callable, List
-from .redis_client import get_redis_client
+from .redis_client import get_redis_client, RedisHealth
 
 logger = logging.getLogger("app.utils.redis_queue")
 
@@ -470,6 +470,7 @@ class RedisStreamQueue:
                 )
                 self._redis_was_down = False
                 self._redis_err_count = 0
+                RedisHealth.note_success()
             for group in groups:
                 if group['name'] == self.group_name:
                     # 'lag' is available in Redis 7.0+. It represents messages not yet delivered to the group.
@@ -481,6 +482,7 @@ class RedisStreamQueue:
             return self.redis.xlen(self.key)
         except Exception as e:
             self._redis_err_count += 1
+            RedisHealth.note_failure()
             if not self._redis_was_down:
                 self._redis_was_down = True
                 logger.error(

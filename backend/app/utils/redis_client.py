@@ -222,3 +222,84 @@ def get_redis_client(decode_responses: bool = True) -> redis.Redis:
 
 async def get_async_redis_client(decode_responses: bool = True) -> async_redis.Redis:
     return await RedisClient.get_async_client(decode_responses=decode_responses)
+
+
+class RedisHealth:
+    """Declared failure edge for the shared Redis bus.
+
+    AD (Suh) re-decomposition: the message bus is an infrastructure DP that
+    sits under every FR. Instead of letting each consumer discover an outage
+    on its own (2026-12-04: Redis died, 151 ERROR lines over 20 min, and
+    /health still answered ok -- a zombie app), one tracker owns the edge:
+    after DEGRADED_AFTER consecutive failed pings the bus is declared
+    degraded, /health reports 503, and transition/recovery log exactly once.
+    """
+    DEGRADED_AFTER = 3
+    _lock = threading.Lock()
+    _consecutive_failures = 0
+    _degraded = False
+    _degraded_since: Optional[float] = None
+
+    @classmethod
+    def note_failure(cls) -> bool:
+        """Record one failed Redis call. True on the ok->degraded transition."""
+        with cls._lock:
+            cls._consecutive_failures += 1
+            if not cls._degraded and cls._consecutive_failures >= cls.DEGRADED_AFTER:
+                cls._degraded = True
+                cls._degraded_since = time.time()
+                logger.error(
+                    f"Redis bus DEGRADED after {cls._consecutive_failures} consecutive "
+                    f"failures. /health will report 503 until recovery."
+                )
+                return True
+            if cls._degraded:
+                logger.debug(
+                    f"Redis still degraded ({cls._consecutive_failures} consecutive failures)"
+                )
+            return False
+
+    @classmethod
+    def note_success(cls) -> bool:
+        """Record one successful Redis call. True if this recovered a degraded bus."""
+        with cls._lock:
+            was_degraded = cls._degraded
+            cls._consecutive_failures = 0
+            cls._degraded = False
+            cls._degraded_since = None
+            if was_degraded:
+                logger.info("Redis bus recovered; /health back to 200.")
+                return True
+            return False
+
+    @classmethod
+    def status(cls) -> dict:
+        with cls._lock:
+            return {
+                "status": "degraded" if cls._degraded else "ok",
+                "consecutive_failures": cls._consecutive_failures,
+                "degraded_since": cls._degraded_since,
+            }
+
+
+async def redis_health_loop(interval: float = 5.0):
+    """Background ping loop: the single detector for Redis outages.
+
+    Pings every `interval` seconds; failures feed RedisHealth (flips to
+    degraded after RedisHealth.DEGRADED_AFTER consecutive misses), successes
+    reset it. Runs as a lifespan background task, cancelled on shutdown.
+    """
+    try:
+        if not get_current_config().redis.enabled:
+            logger.info("Redis disabled in config; health loop not started.")
+            return
+    except Exception:
+        pass
+    while True:
+        try:
+            client = await get_async_redis_client()
+            await client.ping()
+            RedisHealth.note_success()
+        except Exception:
+            RedisHealth.note_failure()
+        await asyncio.sleep(interval)

@@ -701,6 +701,17 @@ async def lifespan(app: FastAPI):
             logger.error(f"Optional Services Failed: {e}")
 
         logger.info("Lifespan startup complete - server ready.")
+
+        # Redis bus health gate (declared failure edge, AD re-decomposition):
+        # ping loop flips RedisHealth to degraded after 3 consecutive misses,
+        # which makes /health answer 503 instead of a zombie "ok".
+        try:
+            from app.utils.redis_client import redis_health_loop
+            await create_background_task(redis_health_loop())
+            logger.info("Redis health monitor started (5s ping, degraded after 3 failures).")
+        except Exception as e:
+            logger.warning(f"Could not start Redis health monitor: {e}")
+
         yield # --- App Running ---
 
     finally:
@@ -969,7 +980,16 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    return {"status": "ok"}
+    from app.utils.redis_client import RedisHealth
+    redis_health = RedisHealth.status()
+    if redis_health["status"] == "degraded":
+        # Declared failure edge for the Redis bus: a degraded app must not
+        # answer "ok" (2026-12-04 zombie: Redis dead 20 min, health still ok).
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "redis": redis_health},
+        )
+    return {"status": "ok", "redis": redis_health}
 
 @app.get("/health/detailed")
 async def detailed_health_check():
@@ -982,12 +1002,12 @@ async def detailed_health_check():
         health["status"] = "degraded"
 
     try:
-        from app.utils.redis_client import get_redis_client
+        from app.utils.redis_client import get_redis_client, RedisHealth
         client = get_redis_client()
         if client.ping():
-            health["services"]["redis"] = {"status": "ok"}
+            health["services"]["redis"] = {"status": "ok", "tracker": RedisHealth.status()}
     except Exception as e:
-        health["services"]["redis"] = {"status": "error", "message": str(e)}
+        health["services"]["redis"] = {"status": "error", "message": str(e), "tracker": RedisHealth.status()}
         health["status"] = "degraded"
 
     try:

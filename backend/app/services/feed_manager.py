@@ -42,7 +42,7 @@ from app.core.inference_worker import inference_worker
 from app.utils.monitoring import FrameTimer, check_system_resources
 from app.utils.planning_metrics import build_feed_metrics_record
 from app.utils.distributed_queue import RedisQueue, RedisStreamQueue, RedisEvent, RedisValue
-from app.utils.redis_client import get_redis_client
+from app.utils.redis_client import get_redis_client, RedisHealth
 from app.utils.shared_frame_buffer import SharedFrameBuffer
 from app.websocket.connection_manager import ConnectionManager, MessagePriority
 from app.services.analytics_service import AnalyticsService
@@ -506,6 +506,7 @@ class FeedManager:
                         f"Scaling monitor recovered after {scaling_err_count} failed iteration(s)."
                     )
                     scaling_err_count = 0
+                    RedisHealth.note_success()
                 # Per-WORKER backlog, not per-slot. Dividing by slot_count (was 16)
                 # diluted the signal ~8x (3 feeds over 16 slots -> avg ~0.2, never
                 # tripping SCALE_UP_THRESHOLD). Dividing by live worker count makes
@@ -590,6 +591,7 @@ class FeedManager:
                 await asyncio.sleep(FeedManagerConstants.SCALE_COOLDOWN)
             except Exception as e:
                 scaling_err_count += 1
+                RedisHealth.note_failure()
                 if scaling_err_count == 1:
                     logger.error(
                         f"Error in scaling monitor: {e}. "
@@ -634,10 +636,12 @@ class FeedManager:
                         f"{pressure_err_count} failed attempt(s)."
                     )
                     pressure_err_count = 0
+                    RedisHealth.note_success()
 
                 await asyncio.sleep(0.5)
             except Exception as e:
                 pressure_err_count += 1
+                RedisHealth.note_failure()
                 if pressure_err_count == 1:
                     logger.error(
                         f"Error updating pipeline pressure: {e}. "
