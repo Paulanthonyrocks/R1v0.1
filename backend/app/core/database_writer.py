@@ -263,14 +263,41 @@ def database_writer_process(
                             it for it in valid_items
                             if it["type"] == "track_summary" and isinstance(it.get("data"), dict)
                         )
+                # These three streams never raise by contract, but an
+                # unexpected escape (e.g. a bug in the write helpers) must
+                # not abort the whole batch iteration and silently drop the
+                # remaining types -- match the track-summary path: log,
+                # re-enqueue, let the bounded retry below handle it.
                 if safety_event_batch:
-                    rows = db_manager.insert_safety_events_batch(safety_event_batch)
-                    if rows == 0:
-                        logger.warning("Safety event batch wrote 0 rows (schema error?)")
+                    try:
+                        rows = db_manager.insert_safety_events_batch(safety_event_batch)
+                        if rows == 0:
+                            logger.warning("Safety event batch wrote 0 rows (schema error?)")
+                    except (DatabaseError, Exception) as e:
+                        logger.error(f"Failed to write {len(safety_event_batch)} safety events: {e}")
+                        failed_items.extend(
+                            it for it in valid_items
+                            if it["type"] == "safety_event" and isinstance(it.get("data"), dict)
+                        )
                 if feed_health_batch:
-                    db_manager.insert_feed_health_batch(feed_health_batch)
-                for obs in weather_batch:
-                    db_manager.insert_weather_observation(obs)
+                    try:
+                        db_manager.insert_feed_health_batch(feed_health_batch)
+                    except (DatabaseError, Exception) as e:
+                        logger.error(f"Failed to write {len(feed_health_batch)} feed health rows: {e}")
+                        failed_items.extend(
+                            it for it in valid_items
+                            if it["type"] == "feed_health" and isinstance(it.get("data"), dict)
+                        )
+                if weather_batch:
+                    try:
+                        for obs in weather_batch:
+                            db_manager.insert_weather_observation(obs)
+                    except (DatabaseError, Exception) as e:
+                        logger.error(f"Failed to write {len(weather_batch)} weather observations: {e}")
+                        failed_items.extend(
+                            it for it in valid_items
+                            if it["type"] == "weather_observation" and isinstance(it.get("data"), dict)
+                        )
 
                 reid_batch = [it for it in valid_items if it["type"] == "reid_identity"]
                 if reid_batch:

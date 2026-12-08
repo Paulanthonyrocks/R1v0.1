@@ -509,12 +509,31 @@ async def get_heatmap_roads(
 @router.get(
     "/travel-times",
     summary="Get Average Travel Times",
-    description="Calculates average travel time between feed pairs.",
+    description=(
+        "Average feed-to-feed travel times. Persisted journey aggregates "
+        "(from vehicle_tracks + ReID, survive restarts) with on-the-fly "
+        "reconstruction as fallback when the persisted table is empty."
+    ),
 )
 async def get_travel_times(
-    hours: int = Query(1, ge=1, le=24),
-    aas: AdvancedAnalyticsService = Depends(get_advanced_analytics_service)
+    hours: int = Query(1, ge=1, le=168),
+    db: DatabaseManager = Depends(get_db_manager),
+    aas: AdvancedAnalyticsService = Depends(get_advanced_analytics_service),
 ):
+    # Persisted-first: db.get_travel_times reads the reconstructed-journey
+    # aggregates, so history is available after a restart and the compute
+    # path only runs while the persisted table is still filling. This
+    # endpoint used to be registered TWICE (the expansion added a second
+    # /travel-times route that FastAPI's first-match routing made dead
+    # code); the two are merged here so there is exactly one owner.
+    try:
+        persisted = await asyncio.to_thread(db.get_travel_times, hours)
+        if persisted:
+            return persisted
+    except Exception as e:
+        logger.warning(
+            f"Persisted travel-times read failed, falling back to compute: {e}"
+        )
     end_time = time.time()
     start_time = end_time - (hours * 3600)
     return await aas.get_average_travel_times(start_time, end_time)
@@ -666,22 +685,6 @@ async def get_journeys(
         return await asyncio.to_thread(db.get_vehicle_journeys, hours, min_legs)
     except Exception as e:
         logger.warning(f"Journeys read failed: {e}")
-        return []
-
-
-@router.get(
-    "/travel-times",
-    summary="Aggregated feed-to-feed travel times",
-    tags=["Analytics"],
-)
-async def get_travel_times(
-    hours: int = Query(24, ge=1, le=168),
-    db: DatabaseManager = Depends(get_db_manager),
-):
-    try:
-        return await asyncio.to_thread(db.get_travel_times, hours)
-    except Exception as e:
-        logger.warning(f"Travel times read failed: {e}")
         return []
 
 

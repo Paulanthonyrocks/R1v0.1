@@ -879,6 +879,14 @@ class AnalyticsService:
                 logger.info("Kafka consumer task started.")
 
     async def stop_background_tasks(self):
+        # Final metrics flush: the buffer commits at 100 rows or every 60s,
+        # so a shutdown would otherwise silently drop the tail (up to 100
+        # location_metrics rows, ~60s of history). _flush_metrics_to_db
+        # no-ops on an empty buffer and never raises past its own handler.
+        try:
+            await self._flush_metrics_to_db()
+        except Exception as e:
+            logger.error(f"Final metrics flush failed during shutdown: {e}")
         if self._node_congestion_task and not self._node_congestion_task.done():
             self._node_congestion_task.cancel()
             try:
