@@ -223,6 +223,11 @@ class CoreModule:
         self._initialize_roi_mask(res)
 
         self.tracker = TrackingManager(self.config, self.fps, feed_id=self.feed_id)
+        # Track-close hook: enqueue a per-track lifecycle summary when a
+        # track expires (timeout or cap cull). Feeds the track_summaries
+        # table via the DB writer; behavioral analytics then read one row
+        # per track instead of re-scanning per-frame vehicle_tracks rows.
+        self.tracker.on_track_expired = self._on_track_expired
 
         calib_cfg = v_cfg.get("calibration", {})
         self.transformer = CoordinateTransformer(calib_cfg)
@@ -1291,6 +1296,54 @@ class CoreModule:
             # Always release the in-flight slot so the track can be OCR'd again.
             with self._ocr_lock:
                 self._ocr_in_flight.discard(tid)
+
+    def _on_track_expired(self, track: Dict[str, Any]) -> None:
+        """Tracker callback: a track just expired (timeout or cap cull).
+
+        Enqueues a compact lifecycle summary ({"type": "track_summary"}).
+        MUST never raise: the timeout path in TrackingManager.update calls
+        this outside its try/except, so an exception here would break
+        tracking for the feed. Queue.Full / any other failure is swallowed.
+        """
+        try:
+            if not self.db_queue:
+                return
+            # Cap-culled tentatives carry no meaningful lifecycle; skip.
+            if track.get("status") == "tentative":
+                return
+            hits = int(track.get("hits", 0) or 0)
+            age = int(track.get("age", hits) or hits)
+            try:
+                fps = float(self.fps) or 30.0
+            except (TypeError, ValueError):
+                fps = 30.0
+            summary = {
+                "feed_id": self.feed_id,
+                "track_id": str(track.get("vehicle_id", "")),
+                "global_vehicle_id": str(track.get("global_vehicle_id") or "") or None,
+                "class_id": int(track.get("class_id", -1)),
+                "class_name": str(
+                    self.vehicle_type_map.get(track.get("class_id", -1), "unknown")
+                ),
+                "hits": hits,
+                # age counts update frames; at the measured feed fps that is
+                # an ESTIMATE of wall-clock duration (no per-track first_seen
+                # is retained by the tracker).
+                "duration_seconds": age / fps,
+                "last_seen": float(track.get("last_seen", time.time())),
+                "last_speed": track.get("speed"),
+                "lane": int(track.get("lane", -1)),
+                "occluded": 1 if track.get("occluded") else 0,
+                "license_plate": str(track.get("license_plate") or "") or None,
+            }
+            if not summary["track_id"]:
+                return
+            self.db_queue.put_nowait({"type": "track_summary", "data": summary})
+        except queue.Full:
+            # Derived data; never stall the tracker on a full DB queue.
+            pass
+        except Exception as e:
+            logger.debug(f"[{self.feed_id}] track summary enqueue failed: {e}")
 
     def _save_vehicle_data(self, tracked_vehicles: Dict[str, TrackData]):
         """

@@ -32,12 +32,11 @@ def database_writer_process(
     heartbeat: Any,
 ):
     """Process dedicated to writing data to the database.
-
     Handles vehicle_data (primary), safety_alert, identified_vehicle,
-    feed_metrics, and reid_identity message types. Validates all items,
-    re-enqueues on transient failures,
-    drains the queue on shutdown, and includes a circuit-breaker for
-    persistent DB outages.
+    feed_metrics, track_summary, safety_event, feed_health,
+    weather_observation, and reid_identity message types. Validates all
+    items, re-enqueues on transient failures, drains the queue on shutdown,
+    and includes a circuit-breaker for persistent DB outages.
     """
 
     batch_size = config.get("database", {}).get("batch_size", 100)
@@ -235,6 +234,44 @@ def database_writer_process(
                     if malformed_metrics:
                         logger.warning(f"Discarded {malformed_metrics} malformed feed_metrics in this batch.")
 
+                # Data-expansion streams (2026-12): track lifecycle summaries,
+                # raw safety events, feed-health snapshots and weather
+                # observations all ride the same single-writer queue so only
+                # this process ever touches SQLite.
+                track_summary_batch = [
+                    it["data"] for it in valid_items
+                    if it["type"] == "track_summary" and isinstance(it.get("data"), dict)
+                ]
+                safety_event_batch = [
+                    it["data"] for it in valid_items
+                    if it["type"] == "safety_event" and isinstance(it.get("data"), dict)
+                ]
+                feed_health_batch = [
+                    it["data"] for it in valid_items
+                    if it["type"] == "feed_health" and isinstance(it.get("data"), dict)
+                ]
+                weather_batch = [
+                    it["data"] for it in valid_items
+                    if it["type"] == "weather_observation" and isinstance(it.get("data"), dict)
+                ]
+                if track_summary_batch:
+                    try:
+                        db_manager.save_track_summaries_batch(track_summary_batch)
+                    except (DatabaseError, Exception) as e:
+                        logger.error(f"Failed to write {len(track_summary_batch)} track summaries: {e}")
+                        failed_items.extend(
+                            it for it in valid_items
+                            if it["type"] == "track_summary" and isinstance(it.get("data"), dict)
+                        )
+                if safety_event_batch:
+                    rows = db_manager.insert_safety_events_batch(safety_event_batch)
+                    if rows == 0:
+                        logger.warning("Safety event batch wrote 0 rows (schema error?)")
+                if feed_health_batch:
+                    db_manager.insert_feed_health_batch(feed_health_batch)
+                for obs in weather_batch:
+                    db_manager.insert_weather_observation(obs)
+
                 reid_batch = [it for it in valid_items if it["type"] == "reid_identity"]
                 if reid_batch:
                     saved_reid = 0
@@ -312,7 +349,7 @@ def database_writer_process(
                         q_depth = db_queue.qsize()
                     except (NotImplementedError, Exception):
                         q_depth = "unknown"
-                    logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, failures={len(failed_items)}), queue_depth={q_depth}")
+                    logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, feed_metrics={len(feed_metrics_batch)}, track_summaries={len(track_summary_batch)}, safety_events={len(safety_event_batch)}, failures={len(failed_items)}), queue_depth={q_depth}")
                     last_metrics_log = now
 
             except Exception as e:
@@ -346,6 +383,14 @@ def database_writer_process(
                             db_manager.save_reid_identity(**item["data"])
                         elif msg_type == "prune_reid_identities":
                             db_manager.prune_reid_identities(**item.get("data", {}))
+                        elif msg_type == "track_summary":
+                            db_manager.save_track_summaries_batch([item["data"]])
+                        elif msg_type == "safety_event":
+                            db_manager.insert_safety_events_batch([item["data"]])
+                        elif msg_type == "feed_health":
+                            db_manager.insert_feed_health_batch([item["data"]])
+                        elif msg_type == "weather_observation":
+                            db_manager.insert_weather_observation(item["data"])
                         drained += 1
                     except Exception as e:
                         logger.critical(f"Critical data loss during drain for {msg_type}: {e}. Item: {item!r}")

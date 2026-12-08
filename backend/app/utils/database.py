@@ -338,7 +338,8 @@ class DatabaseManager:
                         average_speed FLOAT,
                         congestion_score FLOAT,
                         latitude FLOAT,
-                        longitude FLOAT
+                        longitude FLOAT,
+                        extra TEXT
                     );
                 """))
 
@@ -970,6 +971,105 @@ class DatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_fm_timestamp ON feed_metrics(timestamp DESC);"
         )
 
+        # --- Data-expansion tables (2026-12) ---
+        # location_metrics: the AnalyticsService 100-row flush target. SQLite-
+        # only before 2026-12 (Timescale-only schema), which made the flush a
+        # silent no-op on the Kaggle deploy. epoch-float timestamps, matching
+        # every other SQLite table here.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS location_metrics (
+                location_id TEXT NOT NULL,
+                timestamp REAL NOT NULL,
+                vehicle_count INTEGER,
+                average_speed REAL,
+                congestion_score REAL,
+                latitude REAL,
+                longitude REAL,
+                extra TEXT,
+                PRIMARY KEY (location_id, timestamp))""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lm_timestamp ON location_metrics(timestamp DESC);"
+        )
+
+        # track_summaries: one row per expired track, written by CoreModule's
+        # on_track_expired hook. Behavioral analytics without re-scanning
+        # per-frame vehicle_tracks rows. PK is the (feed, track) pair; a
+        # re-fire of the same track (cap-cull + expiry) is idempotent.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS track_summaries (
+                feed_id TEXT NOT NULL,
+                track_id TEXT NOT NULL,
+                global_vehicle_id TEXT,
+                class_id INTEGER,
+                class_name TEXT,
+                hits INTEGER,
+                duration_seconds REAL,
+                last_seen REAL NOT NULL,
+                last_speed REAL,
+                lane INTEGER,
+                occluded INTEGER DEFAULT 0,
+                license_plate TEXT,
+                PRIMARY KEY (feed_id, track_id))""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ts_last_seen ON track_summaries(last_seen DESC);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ts_global_id ON track_summaries(global_vehicle_id);"
+        )
+
+        # safety_events: the RAW safety stream (stopped / wrong-way), one row
+        # per emitted alert. The incidents table is debounced + rate-limited,
+        # so most events never became incidents; without this table the raw
+        # signal (needed for per-1000-vehicle rates and hotspot ranking) died
+        # in the logs.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS safety_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                feed_id TEXT,
+                subtype TEXT,
+                severity TEXT,
+                vehicle_id TEXT,
+                description TEXT,
+                meta TEXT,
+                incident_id TEXT,
+                incident_created INTEGER DEFAULT 0)""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_se_timestamp ON safety_events(timestamp DESC);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_se_subtype ON safety_events(subtype);"
+        )
+
+        # feed_health: periodic operational snapshots (status / fps / error /
+        # slot). Feed uptime and failure history were live-only before.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS feed_health (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                feed_id TEXT,
+                status TEXT,
+                fps REAL,
+                error TEXT,
+                slot INTEGER)""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fh_timestamp ON feed_health(timestamp DESC);"
+        )
+
+        # weather_observations: one row per fresh WeatherService fetch per
+        # location (cache misses only, TTL-bounded). Enables weather-vs-
+        # congestion correlation; weather was previously never stored.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS weather_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                latitude REAL,
+                longitude REAL,
+                temperature_c REAL,
+                conditions TEXT,
+                wind_speed_ms REAL,
+                precip_probability REAL,
+                provider TEXT,
+                raw TEXT)""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wo_geo_ts ON weather_observations(latitude, longitude, timestamp DESC);"
+        )
+
         # ... and other table creation statements ...
         logger.debug("SQLite DB table creation check finished.")
 
@@ -986,22 +1086,44 @@ class DatabaseManager:
         self.mongo_db = None
 
     def prune_old_data(self, retention_days: int = 7) -> int:
-        """Prunes vehicle tracks older than the specified number of days."""
+        """Prunes time-series tables older than the specified number of days.
+
+        vehicle_tracks (original) plus the 2026-12 expansion tables
+        (location_metrics, track_summaries, safety_events, feed_health,
+        weather_observations) so a long-running box cannot grow them without
+        bound. Each DELETE is independent: a failure on one table is logged
+        and the rest still run.
+        """
         cutoff_time = time.time() - (retention_days * 24 * 3600)
-        sql = "DELETE FROM vehicle_tracks WHERE timestamp < ?"
-        try:
-            with self.lock:
-                with self._get_sqlite_connection() as conn:
-                    cursor = conn.cursor()
-                    cursor.execute(sql, (cutoff_time,))
-                    deleted_count = cursor.rowcount
-                    conn.commit()
-            if deleted_count > 0:
-                logger.info(f"Pruned {deleted_count} old records from vehicle_tracks (older than {retention_days} days).")
-            return deleted_count
-        except Exception as e:
-            logger.error(f"Error pruning old data: {e}")
-            return 0
+        prune_targets = [
+            ("vehicle_tracks", "timestamp"),
+            ("location_metrics", "timestamp"),
+            ("track_summaries", "last_seen"),
+            ("safety_events", "timestamp"),
+            ("feed_health", "timestamp"),
+            ("weather_observations", "timestamp"),
+        ]
+        total_deleted = 0
+        for table, column in prune_targets:
+            try:
+                with self.lock:
+                    with self._get_sqlite_connection() as conn:
+                        cursor = conn.cursor()
+                        cursor.execute(
+                            f"DELETE FROM {table} WHERE {column} < ?",
+                            (cutoff_time,),
+                        )
+                        deleted_count = cursor.rowcount or 0
+                        conn.commit()
+                total_deleted += deleted_count
+                if deleted_count > 0:
+                    logger.info(
+                        f"Pruned {deleted_count} old records from {table} "
+                        f"(older than {retention_days} days)."
+                    )
+            except Exception as e:
+                logger.error(f"Error pruning {table}: {e}")
+        return total_deleted
 
     # --- Incident Management ---
     
@@ -1259,68 +1381,176 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"TimescaleDB batch save failed: {e}")
 
-    async def save_location_metrics_batch(self, metrics_list: List[Dict]):
-        """Saves a batch of aggregated location metrics to TimescaleDB."""
-        if not self.timescale_engine:
-            return
+    async def save_location_metrics_batch(self, metrics_list: List[Dict]) -> int:
+        """Saves a batch of aggregated location metrics.
 
-        sql = text("""
-            INSERT INTO location_metrics (
-                location_id, timestamp, vehicle_count, average_speed, 
-                congestion_score, latitude, longitude
-            ) VALUES (
-                :location_id, :timestamp, :vehicle_count, :average_speed,
-                :congestion_score, :latitude, :longitude
-            )
-        """)
+        Writes SQLite ALWAYS (the deployment default) and dual-writes
+        TimescaleDB when one is configured. This method used to early-return
+        unless a TimescaleDB engine existed, so on the Kaggle/SQLite deploy
+        the analytics service computed a location row every frame, logged
+        "Flushed N metrics to database", and silently discarded every one --
+        no durable congestion history existed anywhere. The `extra` JSON
+        (lane_occupancy / queue_lengths, computed by the analytics buffer
+        but previously dropped even on the Timescale path) is persisted too.
+        """
+        if not metrics_list:
+            return 0
 
-        try:
-            async with self.timescale_engine.begin() as conn:
-                params = []
-                for m in metrics_list:
-                    ts = m.get("timestamp")
-                    if isinstance(ts, (int, float)):
-                        ts = datetime.fromtimestamp(ts, tz=timezone.utc)
-                    elif isinstance(ts, str):
-                        try:
-                            ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                        except ValueError:
+        sql = """INSERT OR REPLACE INTO location_metrics (
+            location_id, timestamp, vehicle_count, average_speed,
+            congestion_score, latitude, longitude, extra
+        ) VALUES (?,?,?,?,?,?,?,?)"""
+
+        rows = []
+        for m in metrics_list:
+            if not isinstance(m, dict):
+                continue
+            ts = m.get("timestamp")
+            if isinstance(ts, datetime):
+                ts_epoch = ts.timestamp()
+            elif isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                ts_epoch = float(ts)
+            else:
+                try:
+                    ts_epoch = datetime.fromisoformat(
+                        str(ts).replace("Z", "+00:00")
+                    ).timestamp()
+                except ValueError:
+                    ts_epoch = time.time()
+            extra = m.get("extra_data")
+            if isinstance(extra, (list, dict)):
+                extra = json.dumps(extra, default=float)
+            rows.append((
+                m.get("id"),
+                ts_epoch,
+                m.get("vehicle_count"),
+                m.get("average_speed"),
+                m.get("congestion_score"),
+                m.get("latitude"),
+                m.get("longitude"),
+                extra,
+            ))
+
+        written = 0
+        if rows:
+            try:
+                with self.lock:
+                    with self._get_sqlite_connection() as conn:
+                        conn.executemany(sql, rows)
+                        conn.commit()
+                written = len(rows)
+            except Exception as e:
+                logger.error(f"SQLite location_metrics batch save failed: {e}")
+
+        if self.timescale_engine:
+            ts_sql = text("""
+                INSERT INTO location_metrics (
+                    location_id, timestamp, vehicle_count, average_speed,
+                    congestion_score, latitude, longitude, extra
+                ) VALUES (
+                    :location_id, :timestamp, :vehicle_count, :average_speed,
+                    :congestion_score, :latitude, :longitude, :extra
+                )
+            """)
+            try:
+                async with self.timescale_engine.begin() as conn:
+                    params = []
+                    for m in metrics_list:
+                        if not isinstance(m, dict):
+                            continue
+                        ts = m.get("timestamp")
+                        if isinstance(ts, datetime):
+                            pass
+                        elif isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                            ts = datetime.fromtimestamp(ts, tz=timezone.utc)
+                        elif isinstance(ts, str):
+                            try:
+                                ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                            except ValueError:
+                                ts = datetime.now(timezone.utc)
+                        else:
                             ts = datetime.now(timezone.utc)
-                    
-                    params.append({
-                        "location_id": m.get("id"),
-                        "timestamp": ts,
-                        "vehicle_count": m.get("vehicle_count"),
-                        "average_speed": m.get("average_speed"),
-                        "congestion_score": m.get("congestion_score"),
-                        "latitude": m.get("latitude"),
-                        "longitude": m.get("longitude")
-                    })
-                
-                await conn.execute(sql, params)
-                logger.info(f"Saved {len(params)} location metrics to TimescaleDB.")
-        except Exception as e:
-            logger.error(f"Failed to save location metrics to TimescaleDB: {e}")
+                        extra = m.get("extra_data")
+                        if isinstance(extra, (list, dict)):
+                            extra = json.dumps(extra, default=float)
+                        params.append({
+                            "location_id": m.get("id"),
+                            "timestamp": ts,
+                            "vehicle_count": m.get("vehicle_count"),
+                            "average_speed": m.get("average_speed"),
+                            "congestion_score": m.get("congestion_score"),
+                            "latitude": m.get("latitude"),
+                            "longitude": m.get("longitude"),
+                            "extra": extra,
+                        })
+                    await conn.execute(ts_sql, params)
+                    logger.info(f"Saved {len(params)} location metrics to TimescaleDB.")
+            except Exception as e:
+                logger.error(f"Failed to save location metrics to TimescaleDB: {e}")
+
+        return written
 
     async def get_location_metrics(self, location_id: str, hours: int = 24) -> List[Dict]:
-        """Retrieves historical location metrics from TimescaleDB."""
-        if not self.timescale_engine:
+        """Retrieves historical location metrics.
+
+        TimescaleDB first when configured; SQLite fallback (rows are stored
+        with epoch-float timestamps like every other SQLite table here, and
+        returned as UTC datetimes so callers' isoformat() keeps working).
+        """
+        if self.timescale_engine:
+            start_time = datetime.now(timezone.utc) - timedelta(hours=hours)
+            sql = text("""
+                SELECT * FROM location_metrics
+                WHERE location_id = :location_id
+                AND timestamp >= :start_time
+                ORDER BY timestamp ASC
+            """)
+            try:
+                async with self.timescale_engine.connect() as conn:
+                    result = await conn.execute(sql, {"location_id": location_id, "start_time": start_time})
+                    return [dict(row._mapping) for row in result]
+            except Exception as e:
+                logger.error(f"Failed to query location metrics from TimescaleDB: {e}")
+                return []
+
+        if not self.sqlite_db_path:
             return []
 
-        start_time = datetime.now(timezone.utc) - timedelta(hours=hours)
-        sql = text("""
-            SELECT * FROM location_metrics 
-            WHERE location_id = :location_id 
-            AND timestamp >= :start_time
-            ORDER BY timestamp ASC
-        """)
-
+        start_ts = time.time() - (hours * 3600)
+        sql = """SELECT location_id, timestamp, vehicle_count, average_speed,
+                 congestion_score, latitude, longitude, extra
+                 FROM location_metrics
+                 WHERE location_id = ? AND timestamp >= ?
+                 ORDER BY timestamp ASC"""
         try:
-            async with self.timescale_engine.connect() as conn:
-                result = await conn.execute(sql, {"location_id": location_id, "start_time": start_time})
-                return [dict(row._mapping) for row in result]
+            results = []
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(sql, (location_id, start_ts))
+                    rows = cursor.fetchall()
+            for row in rows:
+                ts = row["timestamp"]
+                extra = row["extra"]
+                if isinstance(extra, str) and extra:
+                    try:
+                        extra = json.loads(extra)
+                    except ValueError:
+                        extra = None
+                results.append({
+                    "location_id": row["location_id"],
+                    "timestamp": datetime.fromtimestamp(ts, tz=timezone.utc)
+                    if isinstance(ts, (int, float)) else ts,
+                    "vehicle_count": row["vehicle_count"],
+                    "average_speed": row["average_speed"],
+                    "congestion_score": row["congestion_score"],
+                    "latitude": row["latitude"],
+                    "longitude": row["longitude"],
+                    "extra": extra if isinstance(extra, dict) else None,
+                })
+            return results
         except Exception as e:
-            logger.error(f"Failed to query location metrics from TimescaleDB: {e}")
+            logger.error(f"SQLite location_metrics query failed: {e}")
             return []
 
     async def get_history_stats(self, feed_id: str, hours: int = 24) -> List[Dict]:
@@ -2357,3 +2587,421 @@ class DatabaseManager:
                 self.mongo_db = None
         else:
             logger.info("MongoDB client was not initialized or already closed.")
+
+    # --- Data-expansion writes (2026-12) ---
+
+    @db_write_retry_decorator
+    def save_track_summaries_batch(self, summaries: List[Dict]) -> int:
+        """Upserts per-track lifecycle summaries (CoreModule on_track_expired).
+
+        Idempotent on (feed_id, track_id): a re-fired expiry (timeout cull +
+        cap cull) replaces the row instead of duplicating it.
+        """
+        if not summaries:
+            return 0
+        sql = """INSERT OR REPLACE INTO track_summaries (
+            feed_id, track_id, global_vehicle_id, class_id, class_name,
+            hits, duration_seconds, last_seen, last_speed, lane, occluded,
+            license_plate
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"""
+        batch_params = []
+        for s in summaries:
+            if not isinstance(s, dict) or not s.get("feed_id") or not s.get("track_id"):
+                continue
+            batch_params.append((
+                s.get("feed_id"),
+                str(s.get("track_id")),
+                str(s.get("global_vehicle_id") or "") or None,
+                s.get("class_id"),
+                s.get("class_name"),
+                s.get("hits"),
+                s.get("duration_seconds"),
+                s.get("last_seen", time.time()),
+                s.get("last_speed"),
+                s.get("lane"),
+                1 if s.get("occluded") else 0,
+                s.get("license_plate"),
+            ))
+        if not batch_params:
+            return 0
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    conn.executemany(sql, batch_params)
+                    conn.commit()
+            return len(batch_params)
+        except Exception as e:
+            logger.error(f"Failed to save track summaries batch: {e}")
+            raise DatabaseError(f"Track summary save failed: {e}") from e
+
+    def insert_safety_events_batch(self, events: List[Dict]) -> int:
+        """Inserts raw safety-alert events (stopped / wrong-way).
+
+        One row per emitted SafetyMonitor alert. The incidents path is
+        debounced, so this table is the only place the full event stream
+        survives. A failed insert must never break incident creation, so
+        this never raises: callers see 0 on failure.
+        """
+        if not events:
+            return 0
+        sql = """INSERT INTO safety_events (
+            timestamp, feed_id, subtype, severity, vehicle_id, description,
+            meta, incident_id, incident_created
+        ) VALUES (?,?,?,?,?,?,?,?,?)"""
+        batch_params = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            meta = ev.get("meta")
+            if isinstance(meta, (dict, list)):
+                meta = json.dumps(meta, default=float)
+            batch_params.append((
+                ev.get("timestamp", time.time()),
+                ev.get("feed_id"),
+                ev.get("subtype"),
+                ev.get("severity"),
+                str(ev.get("vehicle_id")) if ev.get("vehicle_id") is not None else None,
+                ev.get("description"),
+                meta,
+                ev.get("incident_id"),
+                1 if ev.get("incident_created") else 0,
+            ))
+        if not batch_params:
+            return 0
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    conn.executemany(sql, batch_params)
+                    conn.commit()
+            return len(batch_params)
+        except Exception as e:
+            logger.error(f"Failed to insert safety events: {e}")
+            return 0
+
+    def insert_feed_health_batch(self, rows: List[Dict]) -> int:
+        """Inserts periodic feed-health snapshots (status / fps / error / slot)."""
+        if not rows:
+            return 0
+        sql = """INSERT INTO feed_health (
+            timestamp, feed_id, status, fps, error, slot
+        ) VALUES (?,?,?,?,?,?)"""
+        batch_params = []
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("feed_id"):
+                continue
+            batch_params.append((
+                r.get("timestamp", time.time()),
+                r.get("feed_id"),
+                r.get("status"),
+                r.get("fps"),
+                r.get("error"),
+                r.get("slot"),
+            ))
+        if not batch_params:
+            return 0
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    conn.executemany(sql, batch_params)
+                    conn.commit()
+            return len(batch_params)
+        except Exception as e:
+            logger.error(f"Failed to insert feed health rows: {e}")
+            return 0
+
+    def insert_weather_observation(self, obs: Dict) -> bool:
+        """Appends one weather observation (fresh fetches only)."""
+        if not isinstance(obs, dict) or obs.get("latitude") is None or obs.get("longitude") is None:
+            return False
+        raw = obs.get("raw")
+        if isinstance(raw, (dict, list)):
+            raw = json.dumps(raw, default=float)
+        sql = """INSERT INTO weather_observations (
+            timestamp, latitude, longitude, temperature_c, conditions,
+            wind_speed_ms, precip_probability, provider, raw
+        ) VALUES (?,?,?,?,?,?,?,?,?)"""
+        params = (
+            obs.get("timestamp", time.time()),
+            obs.get("latitude"),
+            obs.get("longitude"),
+            obs.get("temperature_c"),
+            obs.get("conditions"),
+            obs.get("wind_speed_ms"),
+            obs.get("precip_probability"),
+            obs.get("provider"),
+            raw,
+        )
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    conn.execute(sql, params)
+                    conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to insert weather observation: {e}")
+            return False
+
+    def get_track_summaries(
+        self, feed_id: Optional[str] = None, hours: int = 24, limit: int = 500
+    ) -> List[Dict]:
+        """Recent track summaries, newest first (optional per-feed filter)."""
+        sql = """SELECT feed_id, track_id, global_vehicle_id, class_id, class_name,
+                 hits, duration_seconds, last_seen, last_speed, lane, occluded,
+                 license_plate
+                 FROM track_summaries WHERE last_seen >= ?"""
+        params: List = [time.time() - hours * 3600]
+        if feed_id:
+            sql += " AND feed_id = ?"
+            params.append(feed_id)
+        sql += " ORDER BY last_seen DESC LIMIT ?"
+        params.append(limit)
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(sql, tuple(params))
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"Failed to read track summaries: {e}")
+            return []
+
+    def get_vehicle_journeys(self, hours: int = 24, min_legs: int = 2) -> List[Dict]:
+        """Cross-feed journeys reconstructed from vehicle_tracks + ReID.
+
+        vehicle_tracks already persists global_vehicle_id per frame, so a
+        journey needs no new producer: legs are (feed, first_seen, last_seen,
+        samples) grouped per identity. A journey is returned only when the
+        identity appears on >= min_legs feeds in the window, ordered by
+        first_seen -- that ordering is what makes the travel-time estimates
+        in get_travel_times meaningful.
+        """
+        start_ts = time.time() - hours * 3600
+        sql = """SELECT global_vehicle_id, feed_id,
+                 MIN(timestamp) AS first_seen, MAX(timestamp) AS last_seen,
+                 COUNT(*) AS samples
+                 FROM vehicle_tracks
+                 WHERE timestamp >= ? AND global_vehicle_id IS NOT NULL
+                   AND global_vehicle_id != ''
+                 GROUP BY global_vehicle_id, feed_id
+                 ORDER BY global_vehicle_id, first_seen"""
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(sql, (start_ts,))
+                    rows = cursor.fetchall()
+        except Exception as e:
+            logger.error(f"Failed to read vehicle journeys: {e}")
+            return []
+        journeys: Dict[str, List[Dict]] = {}
+        for row in rows:
+            journeys.setdefault(row["global_vehicle_id"], []).append({
+                "feed_id": row["feed_id"],
+                "first_seen": row["first_seen"],
+                "last_seen": row["last_seen"],
+                "samples": row["samples"],
+            })
+        result = []
+        for global_id, legs in journeys.items():
+            if len(legs) < min_legs:
+                continue
+            legs.sort(key=lambda leg: leg["first_seen"])
+            result.append({"global_vehicle_id": global_id, "legs": legs})
+        result.sort(key=lambda j: j["legs"][0]["first_seen"], reverse=True)
+        return result
+
+    def get_travel_times(self, hours: int = 24) -> List[Dict]:
+        """Aggregated feed-to-feed travel times from reconstructed journeys.
+
+        For each consecutive leg pair (A -> B) of a journey: travel_seconds =
+        B.first_seen - A.last_seen (time between disappearing from A and
+        appearing on B). Aggregated per (from_feed, to_feed) with count, mean
+        and median. A negative gap (B started before A ended -- overlapping
+        camera views or an id mismatch) is excluded from the statistics.
+        """
+        journeys = self.get_vehicle_journeys(hours=hours, min_legs=2)
+        pairs: Dict[tuple, List[float]] = {}
+        for journey in journeys:
+            legs = journey["legs"]
+            for prev, nxt in zip(legs, legs[1:]):
+                gap = nxt["first_seen"] - prev["last_seen"]
+                if gap < 0:
+                    continue
+                pairs.setdefault((prev["feed_id"], nxt["feed_id"]), []).append(gap)
+        results = []
+        for (from_feed, to_feed), gaps in sorted(pairs.items()):
+            gaps_sorted = sorted(gaps)
+            n = len(gaps_sorted)
+            median = (
+                gaps_sorted[n // 2] if n % 2
+                else (gaps_sorted[n // 2 - 1] + gaps_sorted[n // 2]) / 2.0
+            )
+            results.append({
+                "from_feed": from_feed,
+                "to_feed": to_feed,
+                "samples": n,
+                "mean_seconds": round(sum(gaps_sorted) / n, 1),
+                "median_seconds": round(median, 1),
+                "min_seconds": round(gaps_sorted[0], 1),
+                "max_seconds": round(gaps_sorted[-1], 1),
+            })
+        return results
+
+    def get_safety_event_stats(self, hours: int = 24) -> Dict[str, Any]:
+        """Safety-event counts per (feed, subtype) plus events per 1000
+        vehicles observed (vehicles summed from feed_metrics in the window).
+
+        This is the rate view the incident table cannot provide: incidents
+        are debounced, so raw event volume is the only honest denominator
+        for hotspot ranking and before/after treatment comparison.
+        """
+        start_ts = time.time() - hours * 3600
+        stats: Dict[str, Any] = {"hours": hours, "by_feed": {}, "total_events": 0}
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        """SELECT feed_id, subtype, COUNT(*) AS n
+                           FROM safety_events WHERE timestamp >= ?
+                           GROUP BY feed_id, subtype""",
+                        (start_ts,),
+                    )
+                    event_rows = cursor.fetchall()
+                    cursor.execute(
+                        """SELECT COALESCE(SUM(vehicles_count), 0) AS total
+                           FROM feed_metrics WHERE timestamp >= ?""",
+                        (start_ts,),
+                    )
+                    veh_row = cursor.fetchone()
+        except Exception as e:
+            logger.error(f"Failed to compute safety event stats: {e}")
+            return stats
+        vehicles = float(veh_row["total"]) if veh_row else 0.0
+        stats["vehicles_observed"] = int(vehicles)
+        total = 0
+        for row in event_rows:
+            feed = row["feed_id"] or "unknown"
+            feed_bucket = stats["by_feed"].setdefault(feed, {"events": 0, "subtypes": {}})
+            n = int(row["n"])
+            feed_bucket["events"] += n
+            feed_bucket["subtypes"][row["subtype"] or "unknown"] = n
+            total += n
+        stats["total_events"] = total
+        if vehicles > 0:
+            stats["events_per_1000_vehicles"] = round(total / vehicles * 1000.0, 3)
+            for feed_bucket in stats["by_feed"].values():
+                feed_bucket["events_per_1000_vehicles"] = round(
+                    feed_bucket["events"] / vehicles * 1000.0, 3
+                )
+        return stats
+
+    def get_feed_health_history(
+        self, feed_id: Optional[str] = None, hours: int = 24, limit: int = 500
+    ) -> List[Dict]:
+        """Recent feed-health snapshots, newest first."""
+        sql = """SELECT timestamp, feed_id, status, fps, error, slot
+                 FROM feed_health WHERE timestamp >= ?"""
+        params: List = [time.time() - hours * 3600]
+        if feed_id:
+            sql += " AND feed_id = ?"
+            params.append(feed_id)
+        sql += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(sql, tuple(params))
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"Failed to read feed health history: {e}")
+            return []
+
+    def get_weather_observations(
+        self,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+        hours: int = 24,
+        limit: int = 500,
+    ) -> List[Dict]:
+        """Recent weather observations, newest first (optional geo filter)."""
+        sql = """SELECT timestamp, latitude, longitude, temperature_c, conditions,
+                 wind_speed_ms, precip_probability, provider
+                 FROM weather_observations WHERE timestamp >= ?"""
+        params: List = [time.time() - hours * 3600]
+        if latitude is not None and longitude is not None:
+            sql += " AND ABS(latitude - ?) < 0.01 AND ABS(longitude - ?) < 0.01"
+            params.extend([latitude, longitude])
+        sql += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(sql, tuple(params))
+                    return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"Failed to read weather observations: {e}")
+            return []
+
+    def get_incident_lifecycle_stats(self, hours: int = 24) -> Dict[str, Any]:
+        """Incident lifecycle aggregates from the incidents table.
+
+        time-to-last-update seconds = updated_at - timestamp (the incidents
+        table has no separate acknowledged_at; updated_at moves on status
+        changes, so this is an upper bound on acknowledge time and the best
+        available MTTR proxy without a schema change).
+        """
+        start_ts = time.time() - hours * 3600
+        stats: Dict[str, Any] = {"hours": hours, "total": 0, "open": 0, "closed": 0}
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        """SELECT status, severity, timestamp, created_at, updated_at
+                           FROM incidents WHERE timestamp >= ?""",
+                        (start_ts,),
+                    )
+                    rows = cursor.fetchall()
+        except Exception as e:
+            logger.error(f"Failed to compute incident lifecycle stats: {e}")
+            return stats
+        open_statuses = {"NEW", "ACKNOWLEDGED", "INVESTIGATING"}
+        by_severity: Dict[str, int] = {}
+        update_seconds: List[float] = []
+        for row in rows:
+            stats["total"] += 1
+            status = row["status"]
+            if status in open_statuses:
+                stats["open"] += 1
+            else:
+                stats["closed"] += 1
+            sev = row["severity"] or "unknown"
+            by_severity[sev] = by_severity.get(sev, 0) + 1
+            created = row["created_at"]
+            updated = row["updated_at"]
+            try:
+                delta = _iso_seconds(updated) - _iso_seconds(created)
+                if delta >= 0:
+                    update_seconds.append(delta)
+            except (ValueError, TypeError):
+                continue
+        stats["by_severity"] = by_severity
+        if update_seconds:
+            update_seconds.sort()
+            n = len(update_seconds)
+            stats["mean_seconds_to_last_update"] = round(sum(update_seconds) / n, 1)
+            stats["median_seconds_to_last_update"] = round(
+                update_seconds[n // 2] if n % 2
+                else (update_seconds[n // 2 - 1] + update_seconds[n // 2]) / 2.0, 1
+            )
+        return stats
+
+
+def _iso_seconds(value: Any) -> float:
+    """Epoch seconds for ISO strings or epoch numbers (incidents timestamps)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()

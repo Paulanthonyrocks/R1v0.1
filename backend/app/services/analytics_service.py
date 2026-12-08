@@ -280,14 +280,16 @@ class AnalyticsService:
         if vehicles and self._safety_monitor:
             ts_float = timestamp.timestamp() if isinstance(timestamp, datetime) else timestamp
             alerts = self._safety_monitor.update(feed_id, vehicles, ts_float)
+            event_rows = []
             for alert in alerts:
                 # Convert Safety Alert to Incident
                 inc_sev = IncidentSeverityEnum.CRITICAL if alert["severity"] == "critical" else IncidentSeverityEnum.HIGH
                 # Awaited (not fire-and-forget): see anomaly path above -- a
                 # dropped task here would silently lose a critical/wrong-way
                 # incident. Per-alert, low frequency, so safe to await.
+                incident_id = None
                 try:
-                    await self._incident_manager.create_incident(
+                    incident_id = await self._incident_manager.create_incident(
                         location={"latitude": latitude, "longitude": longitude},
                         incident_type=IncidentTypeEnum.ACCIDENT if alert["subtype"] == "stopped_vehicle" else IncidentTypeEnum.OTHER,
                         severity=inc_sev,
@@ -297,6 +299,29 @@ class AnalyticsService:
                     )
                 except Exception as e_inc:
                     logger.error(f"Failed to persist safety incident for {feed_id}: {e_inc}")
+                # Persist the RAW safety event alongside the (debounced)
+                # incident. The incidents table rate-limits, so without this
+                # row most safety events left no durable trace and per-1000-
+                # vehicle rates could not be computed. Never raises; a DB
+                # failure here must not affect incident creation.
+                event_rows.append({
+                    "timestamp": ts_float,
+                    "feed_id": feed_id,
+                    "subtype": alert.get("subtype"),
+                    "severity": alert.get("severity"),
+                    "vehicle_id": alert.get("vehicle_id"),
+                    "description": alert.get("description"),
+                    "meta": alert.get("meta"),
+                    "incident_id": incident_id,
+                    "incident_created": 1 if incident_id else 0,
+                })
+            if event_rows and hasattr(self._db_manager, "insert_safety_events_batch"):
+                try:
+                    await asyncio.to_thread(
+                        self._db_manager.insert_safety_events_batch, event_rows
+                    )
+                except Exception as e_se:
+                    logger.warning(f"Failed to persist safety events for {feed_id}: {e_se}")
         
         # Include calibration status in metrics for frontend HUD
         if self._safety_monitor:

@@ -129,6 +129,8 @@ class FeedManager:
         self._delay_adjustment_factor = self.config.get("delay_adjustment_factor", FeedManagerConstants.DELAY_ADJUSTMENT_FACTOR_DEFAULT)
         self._last_queue_log_time = 0.0
         self._queue_log_interval = self.config.get("queue_log_interval", FeedManagerConstants.QUEUE_LOG_INTERVAL_DEFAULT)
+        # Periodic feed-health snapshot cadence (feed_health table; dec-2026).
+        self._last_health_snapshot_time = 0.0
 
         # Metrics aggregation window
         self._metrics_averaging_window = self.config.get("metrics_averaging_window_seconds", FeedManagerConstants.METRICS_WINDOW_DEFAULT)
@@ -2090,11 +2092,53 @@ class FeedManager:
     # --- Background Reader ---
     # Result processing is now handled by the ResultProcessor service.
 
+    async def _record_feed_health(self) -> None:
+        """Periodic feed-health snapshot into the feed_health table.
+
+        Feeds were live-only before (status transitions visible via WS but
+        never persisted), so uptime / flap / failure history could not be
+        reconstructed after the fact. One row per registry entry per tick;
+        runs off the existing result-processor loop, so it costs no new task.
+        Any failure is debug-level: telemetry must never disturb the loop.
+        """
+        db = getattr(getattr(self, "_analytics_service", None), "_db_manager", None)
+        if db is None or not hasattr(db, "insert_feed_health_batch"):
+            return
+        now = time.time()
+        rows = []
+        for feed_id, entry in self.process_registry.items():
+            status = entry.get("status")
+            status_val = getattr(status, "value", status)
+            timer = entry.get("timer")
+            fps = None
+            try:
+                fps = timer.get_fps("loop_total") if timer else None
+            except Exception:
+                fps = None
+            rows.append({
+                "timestamp": now,
+                "feed_id": feed_id,
+                "status": str(status_val) if status_val is not None else None,
+                "fps": fps,
+                "error": entry.get("error_message"),
+                "slot": entry.get("inference_slot"),
+            })
+        if not rows:
+            return
+        try:
+            await asyncio.to_thread(db.insert_feed_health_batch, rows)
+        except Exception as e:
+            self.logger.debug(f"Feed health snapshot failed: {e}")
+
     async def _handle_periodic_tasks(self):
         now = time.time()
         if now - self._last_kpi_broadcast_time >= self._kpi_broadcast_interval:
             await self._broadcast_kpi_update()
             self._last_kpi_broadcast_time = now
+
+        if now - self._last_health_snapshot_time >= 30.0:
+            self._last_health_snapshot_time = now
+            await self._record_feed_health()
 
         if now - self._last_queue_log_time >= 30.0:
             self._last_queue_log_time = now

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
@@ -623,3 +624,133 @@ async def get_emissions(
     except Exception as e:
         logger.warning(f"Emissions endpoint degraded: {e}")
         return {"hourly_co2_kg": 0.0, "method": "degraded", "error": str(e)}
+
+
+# --- Data-expansion read endpoints (2026-12) ---
+# Back the tables added with the persistence expansion: track_summaries,
+# safety_events, feed_health, weather_observations, plus the journey /
+# travel-time / incident-lifecycle aggregates derived from vehicle_tracks
+# and incidents. All read SQLite (or TimescaleDB when configured) through
+# DatabaseManager and degrade to empty payloads instead of 500s, matching
+# the /history contract: telemetry reads must never hard-fail a dashboard.
+
+@router.get(
+    "/tracks/summaries",
+    summary="Recent per-track lifecycle summaries",
+    tags=["Analytics"],
+)
+async def get_track_summaries(
+    feed_id: Optional[str] = Query(None),
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(500, ge=1, le=5000),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_track_summaries, feed_id, hours, limit)
+    except Exception as e:
+        logger.warning(f"Track summaries read failed: {e}")
+        return []
+
+
+@router.get(
+    "/journeys",
+    summary="Cross-feed vehicle journeys reconstructed from ReID identities",
+    tags=["Analytics"],
+)
+async def get_journeys(
+    hours: int = Query(24, ge=1, le=168),
+    min_legs: int = Query(2, ge=2, le=10),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_vehicle_journeys, hours, min_legs)
+    except Exception as e:
+        logger.warning(f"Journeys read failed: {e}")
+        return []
+
+
+@router.get(
+    "/travel-times",
+    summary="Aggregated feed-to-feed travel times",
+    tags=["Analytics"],
+)
+async def get_travel_times(
+    hours: int = Query(24, ge=1, le=168),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_travel_times, hours)
+    except Exception as e:
+        logger.warning(f"Travel times read failed: {e}")
+        return []
+
+
+@router.get(
+    "/safety/events",
+    summary="Safety event counts per feed/subtype (+ per-1000-vehicle rates)",
+    tags=["Analytics"],
+)
+async def get_safety_event_stats(
+    hours: int = Query(24, ge=1, le=168),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_safety_event_stats, hours)
+    except Exception as e:
+        logger.warning(f"Safety stats read failed: {e}")
+        return {"hours": hours, "by_feed": {}, "total_events": 0, "error": str(e)}
+
+
+@router.get(
+    "/feeds/health",
+    summary="Persisted feed-health snapshots",
+    tags=["Analytics"],
+)
+async def get_feed_health(
+    feed_id: Optional[str] = Query(None),
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(500, ge=1, le=5000),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_feed_health_history, feed_id, hours, limit)
+    except Exception as e:
+        logger.warning(f"Feed health read failed: {e}")
+        return []
+
+
+@router.get(
+    "/weather/observations",
+    summary="Weather observations (joinable against location metrics)",
+    tags=["Analytics"],
+)
+async def get_weather_observations(
+    latitude: Optional[float] = Query(None),
+    longitude: Optional[float] = Query(None),
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(500, ge=1, le=5000),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(
+            db.get_weather_observations, latitude, longitude, hours, limit
+        )
+    except Exception as e:
+        logger.warning(f"Weather observations read failed: {e}")
+        return []
+
+
+@router.get(
+    "/incidents/lifecycle",
+    summary="Incident lifecycle aggregates (open/closed, time-to-last-update)",
+    tags=["Analytics"],
+)
+async def get_incident_lifecycle(
+    hours: int = Query(24, ge=1, le=168),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_incident_lifecycle_stats, hours)
+    except Exception as e:
+        logger.warning(f"Incident lifecycle read failed: {e}")
+        return {"hours": hours, "total": 0, "open": 0, "closed": 0, "error": str(e)}

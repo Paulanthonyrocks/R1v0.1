@@ -36,7 +36,7 @@ class WeatherService(BaseApiClient):
     """
 
     def __init__(self, api_key: str, api_url: str, cache_ttl_minutes: int = 10, timeout: float = 10.0,
-                 provider: str = "openweathermap"):
+                 provider: str = "openweathermap", db_manager: Any = None):
         if provider == "open-meteo" and not api_url:
             api_url = DEFAULT_OPEN_METEO_URL
         super().__init__(base_url=api_url, timeout=timeout)
@@ -47,6 +47,11 @@ class WeatherService(BaseApiClient):
         self._cache: Dict[str, Dict[str, Any]] = {}
         self._cache_expiry: Dict[str, datetime] = {}
         self.logger = logging.getLogger(__name__)
+        # Optional persistence hook: when wired, every FRESH fetch (cache
+        # miss only) appends a row to the weather_observations table so
+        # weather can be joined against congestion/location metrics later.
+        # Without it the service behaves exactly as before.
+        self._db_manager = db_manager
 
     async def get_current_weather(self, lat: float, lon: float) -> Dict[str, Any]:
         """Get current weather for a given location with async HTTP request"""
@@ -83,6 +88,7 @@ class WeatherService(BaseApiClient):
                 # Cache the data
                 self._cache[cache_key] = weather_data
                 self._cache_expiry[cache_key] = now + self.cache_ttl
+                self._record_observation(lat, lon, weather_data)
 
             except (ValueError, TypeError, KeyError, IndexError) as e:
                 raise HTTPException(status_code=502, detail="Invalid response from weather service") from e
@@ -112,6 +118,38 @@ class WeatherService(BaseApiClient):
             "precipitation_chance": self._calculate_precipitation_chance(weather_data),
             "wind_speed": weather_data["wind"]["speed"],
         }
+
+    def _record_observation(self, lat: float, lon: float, weather_data: Dict[str, Any]) -> None:
+        """Append one weather observation row (best-effort, never raises).
+
+        Called on FRESH fetches only (after the cache is populated), so a
+        location with the default 10-minute TTL yields ~6 rows/hour, not one
+        per request. Nothing here may fail the request path.
+        """
+        if self._db_manager is None:
+            return
+        try:
+            main = weather_data.get("main") or {}
+            wind = weather_data.get("wind") or {}
+            conditions = None
+            weather_list = weather_data.get("weather")
+            if isinstance(weather_list, list) and weather_list:
+                conditions = weather_list[0].get("main")
+            pop = weather_data.get("pop")
+            obs = {
+                "timestamp": datetime.now(timezone.utc).timestamp(),
+                "latitude": lat,
+                "longitude": lon,
+                "temperature_c": main.get("temp"),
+                "conditions": conditions,
+                "wind_speed_ms": wind.get("speed"),
+                "precip_probability": pop,
+                "provider": self.provider,
+                "raw": weather_data,
+            }
+            self._db_manager.insert_weather_observation(obs)
+        except Exception as e:
+            self.logger.debug(f"Weather observation persist skipped: {e}")
 
     @staticmethod
     def _from_open_meteo(payload: Any) -> Dict[str, Any]:

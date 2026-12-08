@@ -32,6 +32,12 @@ _PLANNING_EXTRA_KEYS = (
     "low_quality_tracks",
     "occluded_tracks",
     "frames_skipped",
+    # Detection-quality funnel (WorkerMetrics.to_dict; cumulative):
+    # raw detections, survivors after ROI, and final count after the
+    # geometry filter / split merge / per-frame cap.
+    "dets_raw",
+    "dets_after_roi",
+    "dets_postproc",
 )
 
 

@@ -56,6 +56,14 @@ class WorkerMetrics:
         self.reads_skipped = 0
         self.errors = 0
         self.shm_leaks = 0
+        # Detection-quality funnel counters (dec-2026): cumulative over the
+        # worker's lifetime, no windowing (a windowed funnel would misreport
+        # when detect frames are sparse). Tracked so the geometry filter /
+        # split merge / per-frame cap stop being invisible in the DB: they
+        # ride feed_metrics.extra via planning_metrics._PLANNING_EXTRA_KEYS.
+        self.dets_raw = 0
+        self.dets_after_roi = 0
+        self.dets_postproc = 0
         self.start_time = time.monotonic()
         # Rolling window for current FPS
         self._frame_timestamps = deque()
@@ -90,6 +98,9 @@ class WorkerMetrics:
             "reads_skipped": self.reads_skipped,
             "shm_leaks": self.shm_leaks,
             "errors": self.errors,
+            "dets_raw": self.dets_raw,
+            "dets_after_roi": self.dets_after_roi,
+            "dets_postproc": self.dets_postproc,
             "uptime_seconds": uptime,
             "fps": rolling_fps,
             "lifetime_fps": self.frames_processed / uptime if uptime > 0 else 0

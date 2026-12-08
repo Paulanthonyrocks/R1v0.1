@@ -213,6 +213,9 @@ class ServiceRegistry:
                     api_key=_api_key,
                     cache_ttl_minutes=_weather_cfg.get("cache_ttl_minutes", 10),
                     provider=_weather_cfg.get("provider", "open-meteo" if not _api_key else "openweathermap"),
+                    # Persist every fresh fetch to weather_observations
+                    # (joinable against location metrics / congestion later).
+                    db_manager=db_manager,
                 )
                 logger.info(f"WeatherService initialized (provider={self._weather_service.provider}).")
             else:

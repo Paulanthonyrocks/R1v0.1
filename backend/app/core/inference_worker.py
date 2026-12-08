@@ -1535,6 +1535,14 @@ def inference_worker(
                                         _pp.get("merge_gap_classes", []) or []
                                     ),
                                 )
+                            # Detection-quality funnel (dec-2026): cumulative
+                            # counters persist where detections are lost
+                            # (geometry filter, split merge, per-frame cap)
+                            # so detector tuning has DB evidence instead of
+                            # DEBUG-only "det frame=" lines.
+                            metrics_obj.dets_raw += _n_raw
+                            metrics_obj.dets_after_roi += _n_after_roi
+                            metrics_obj.dets_postproc += len(formatted_dets)
                             if meta["frame_index"] % 25 == 0:
                                 # Detection reachability probe: the furthest-right
                                 # detection center (post-ROI). If a feed's detections
