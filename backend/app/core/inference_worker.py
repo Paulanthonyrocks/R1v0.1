@@ -46,6 +46,13 @@ try:
 except Exception:
     col_frame_stats = None
 
+# Headway analysis (same-lane following distance / steady-following gap).
+# Metrics-only companion to tailgating -- pure predicates, no emissions.
+try:
+    from app.services.headway import frame_stats as hw_frame_stats
+except Exception:
+    hw_frame_stats = None
+
 logger = logging.getLogger("Inference")
 
 # Warn-once guards: the lane-detection deprecation warnings used to fire on
@@ -308,6 +315,9 @@ _BE_TOTAL_BY_FEED: Dict[str, Dict[str, int]] = {}
 _BE_LAST_BY_FEED: Dict[str, Dict[str, float]] = {}
 _COL_TOTAL_BY_FEED: Dict[str, int] = {}
 _COL_LAST_FIRE_BY_FEED: Dict[str, float] = {}
+# Headway metrics: per-feed cumulative violating-pair count (metrics only,
+# headway never emits anomalies -- tailgating owns the incident path).
+_HW_TOTAL_BY_FEED: Dict[str, int] = {}
 # Last processed frame index per feed (snapshot sidecar provenance).
 _LAST_FRAME_IDX_BY_FEED: Dict[str, int] = {}
 # Throttle state for publishing the processed-frame frontier above. The
@@ -643,6 +653,8 @@ def inference_worker(
     be_enabled = bool(be_cfg.get("enabled", True)) and be_frame_stats is not None
     col_cfg = config.get("collision_detection", {}) or {}
     col_enabled = bool(col_cfg.get("enabled", True)) and col_frame_stats is not None
+    hw_cfg = config.get("headway", {}) or {}
+    hw_enabled = bool(hw_cfg.get("enabled", True)) and hw_frame_stats is not None
     display_conf_floor = float(vehicle_det_cfg.get("confidence_threshold", 0.25))
     low_conf_floor = float(vehicle_det_cfg.get("low_confidence_threshold", 0.1))
     batch_conf_floor = min(display_conf_floor, low_conf_floor)
@@ -1112,6 +1124,7 @@ def inference_worker(
                                    _TG_LAST_FIRE_BY_FEED, _BE_STATE_BY_FEED,
                                    _BE_TOTAL_BY_FEED, _BE_LAST_BY_FEED,
                                    _COL_TOTAL_BY_FEED, _COL_LAST_FIRE_BY_FEED,
+                                   _HW_TOTAL_BY_FEED,
                                    _LAST_FRAME_IDX_BY_FEED, _LAST_IDX_PUB_TS_BY_FEED):
                             _d.pop(feed_id, None)
                         if msg_id and hasattr(slot_q_ref, "ack"):
@@ -1767,6 +1780,7 @@ def inference_worker(
                         tg_frame = None
                         be_frame = None
                         col_frame = None
+                        hw_frame = None
                         if vru_enabled and meta["should_detect"] and not batch_inference_failed:
                             _vru_dets = batch_vru_map.get(i, [])
                             if _vru_dets:
@@ -1793,6 +1807,14 @@ def inference_worker(
                                                 f"dist={_ev0.get('min_dist_px')}px"
                                             ),
                                             "location": None,
+                                            # Carries this frame's near-miss pairs
+                                            # (capped at vru max_events) so the
+                                            # analytics consumer can persist each
+                                            # pair to the raw safety_events stream
+                                            # (per-pair cooldown) -- the incident
+                                            # path stays feed-rate-limited, but
+                                            # the conflict-rate record is complete.
+                                            "events": vru_frame["events"],
                                         })
 
                         # Tailgating: same-lane follower closing on a leader with
@@ -1826,6 +1848,21 @@ def inference_worker(
                                         ),
                                         "location": None,
                                     })
+
+                        # Headway: same-lane following distance (steady-state
+                        # tailgating's TTC gate never sees). Metrics-only --
+                        # no anomalies/incidents (the per-lane distribution
+                        # lands in combined_metrics["headway"] and rides
+                        # feed_metrics.extra via planning_metrics).
+                        if hw_enabled and meta["should_detect"] and not batch_inference_failed:
+                            hw_frame = hw_frame_stats(
+                                vis_tracks,
+                                gap_threshold_px=float(hw_cfg.get("gap_threshold_px", 40.0)),
+                                min_speed_px_s=float(hw_cfg.get("min_speed_px_s", 5.0)),
+                                max_events=int(hw_cfg.get("max_events", 5)),
+                            )
+                            _fkey = meta["feed_id"]
+                            _HW_TOTAL_BY_FEED[_fkey] = _HW_TOTAL_BY_FEED.get(_fkey, 0) + hw_frame["violations_frame"]
 
                         # Behavior events: per-vehicle speeding vs speed_limit,
                         # illegal-parking candidates (stationary in a committed
@@ -1963,6 +2000,23 @@ def inference_worker(
                                 "collisions_total": _COL_TOTAL_BY_FEED.get(_fkey, 0),
                                 "events": col_frame["collisions"] if col_frame else [],
                             }
+                        if hw_enabled:
+                            _fkey = meta["feed_id"]
+                            combined_metrics["headway"] = {
+                                "following_pairs": hw_frame["following_pairs"] if hw_frame else 0,
+                                "violations_frame": hw_frame["violations_frame"] if hw_frame else 0,
+                                "violations_total": _HW_TOTAL_BY_FEED.get(_fkey, 0),
+                                "mean_gap_px": hw_frame["mean_gap_px"] if hw_frame else None,
+                                "lanes": hw_frame["lanes"] if hw_frame else {},
+                                "events": hw_frame["events"] if hw_frame else [],
+                            }
+                        # Turning movements: per-feed aggregate owned by
+                        # CoreModule (classification runs once per track at
+                        # expiry). Empty dict when disabled/unavailable, so
+                        # the merge is unconditional.
+                        _mv_metrics = core.movement_metrics()
+                        if _mv_metrics:
+                            combined_metrics["movements"] = _mv_metrics
 
                         metrics_obj.mark_frame()  # increments frames_processed AND records rolling fps
 

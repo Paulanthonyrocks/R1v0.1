@@ -35,6 +35,13 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+
+def _csv_cell(c: str) -> str:
+    """CSV-escape one cell (RFC 4180 minimal: quote on comma/quote/newline)."""
+    if any(ch in c for ch in (",", '"', "\n", "\r")):
+        return '"' + c.replace('"', '""') + '"'
+    return c
+
 # --- Pydantic Models for new endpoints ---
 
 class GetAverageTrafficRequest(BaseModel):
@@ -505,6 +512,130 @@ async def get_heatmap_roads(
     aas: AdvancedAnalyticsService = Depends(get_advanced_analytics_service)
 ):
     return await aas.get_heatmap_road_data(feed_id, hours, max_points)
+
+@router.get(
+    "/movements",
+    summary="Get turning-movement counts",
+    description=(
+        "Turning-movement counts (through / left / right / u_turn) by class, "
+        "lane-band transition, and over the retained window. Classified at "
+        "track expiry from each vehicle's observed trajectory "
+        "(app/services/movements.py). Direction-only, so defensible on "
+        "uncalibrated feeds; lane transitions carry the positional-band "
+        "caveat (no CV lane model)."
+    ),
+)
+async def get_movements(
+    feed_id: Optional[str] = Query(None),
+    hours: int = Query(24, ge=1, le=168),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    # SQLite read path (the deploy default). Each response carries a
+    # provenance block so a consumer never mistakes band-derived lane
+    # transitions for surveyed movement counts.
+    return await asyncio.to_thread(db.get_movement_summary, feed_id, hours)
+
+
+@router.get(
+    "/count-matrix",
+    summary="TMAS-style planning count matrix (15-min buckets)",
+    description=(
+        "Per-bucket per-feed volume/speed/congestion means plus per-lane, "
+        "per-class and turning-movement counts, over the retained history. "
+        "Merges metrics_rollups (past the 7-day raw window) with raw "
+        "feed_metrics (recent), so a 30-day query returns 30 days. "
+        "Volumes are means of instantaneous per-frame counts, not passage "
+        "counts; movement counts are exact classified totals."
+    ),
+)
+async def get_count_matrix(
+    feed_id: Optional[str] = Query(None),
+    hours: int = Query(24, ge=1, le=720),
+    bucket_minutes: int = Query(15, ge=1, le=60),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_count_matrix, feed_id, hours, bucket_minutes)
+    except Exception as e:
+        logger.warning(f"Count matrix read failed: {e}")
+        return {"hours": int(hours), "bucket_minutes": int(bucket_minutes),
+                "feed_id": feed_id, "buckets": [], "movement_totals": {},
+                "provenance": {"method": "metrics_rollups + feed_metrics merge",
+                               "confidence": f"unavailable: {e}"}}
+
+
+@router.get(
+    "/count-matrix.csv",
+    summary="Count matrix as CSV (planner-native export)",
+    description=(
+        "Same series as /count-matrix, exported CSV (one row per "
+        "bucket x feed, movement counts as trailing columns). Directly "
+        "loadable by spreadsheet/TMAS tooling."
+    ),
+)
+async def export_count_matrix_csv(
+    feed_id: Optional[str] = Query(None),
+    hours: int = Query(24, ge=1, le=720),
+    bucket_minutes: int = Query(15, ge=1, le=60),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        matrix = await asyncio.to_thread(db.get_count_matrix, feed_id, hours, bucket_minutes)
+    except Exception as e:
+        logger.warning(f"Count matrix CSV export failed: {e}")
+        matrix = {"buckets": []}
+    from fastapi.responses import Response
+    header = ["bucket_iso", "bucket_ts", "feed_id", "samples", "vehicles_avg",
+              "speed_avg", "congestion_avg", "left", "right", "through", "u_turn"]
+    lines = [",".join(header)]
+    for row in matrix.get("buckets", []):
+        mv = row.get("movements") or {}
+        cells = [
+            datetime.fromtimestamp(row.get("bucket_ts", 0), tz=timezone.utc).isoformat(),
+            str(row.get("bucket_ts", "")),
+            str(row.get("feed_id", "")),
+            str(row.get("samples", 0) or 0),
+            "" if row.get("vehicles_avg") is None else str(row.get("vehicles_avg")),
+            "" if row.get("speed_avg") is None else str(row.get("speed_avg")),
+            "" if row.get("congestion_avg") is None else str(row.get("congestion_avg")),
+            str(mv.get("left", 0) or 0),
+            str(mv.get("right", 0) or 0),
+            str(mv.get("through", 0) or 0),
+            str(mv.get("u_turn", 0) or 0),
+        ]
+        # CSV-escape: quote a cell if it holds a comma/quote/newline.
+        lines.append(",".join(_csv_cell(c) for c in cells))
+    return Response(content="\n".join(lines) + "\n", media_type="text/csv",
+                    headers={"Content-Disposition":
+                             "attachment; filename=count-matrix.csv"})
+
+
+@router.get(
+    "/safety/vru",
+    summary="VRU near-miss conflict summary (Vision-Zero tier)",
+    description=(
+        "Vulnerable-road-user near-miss conflicts per feed / class / severity, "
+        "the worst-conflict vehicles, and exposure-normalized conflict rate "
+        "(per 1000 mean VRUs) from the raw safety_events stream written by the "
+        "analytics pair persistence. Pixel-space kinematics until feeds are "
+        "homography-calibrated; exposure covers the recent raw window."
+    ),
+)
+async def get_vru_conflicts(
+    feed_id: Optional[str] = Query(None),
+    hours: int = Query(24, ge=1, le=168),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_vru_conflict_summary, feed_id, hours)
+    except Exception as e:
+        logger.warning(f"VRU conflict summary failed: {e}")
+        return {"hours": int(hours), "feed_id": feed_id, "total": 0,
+                "by_feed": {}, "by_vru_class": {}, "by_severity": {},
+                "top_conflicts": [], "mean_ttc_sec": None, "conflict_rate": {},
+                "provenance": {"method": "safety_events(vru_near_miss)",
+                               "confidence": f"unavailable: {e}"}}
+
 
 @router.get(
     "/travel-times",

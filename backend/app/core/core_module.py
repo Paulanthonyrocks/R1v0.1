@@ -31,6 +31,17 @@ except Exception:
     adjust_velocity = None
     select_crop_regions = offset_box = merge_detections = None
 
+# Turning movements (pure stdlib, guarded like the perception-quality
+# imports): the sampler rides the tracker's persistent track dict and
+# classify_trajectory runs once per track at on_track_expired.
+try:
+    from ..services.movements import (
+        sample_trajectory, classify_trajectory, MOVEMENTS,
+    )
+except Exception:  # pragma: no cover - standalone/test import context
+    sample_trajectory = classify_trajectory = None
+    MOVEMENTS = ()
+
 # Utility imports
 try:
     from ..utils.image_processing import LicensePlatePreprocessor
@@ -301,6 +312,18 @@ class CoreModule:
         self._ms_cfg = config.get("multi_scale", {}) or {}
         self._cm_cfg = config.get("camera_motion", {}) or {}
         self._motion_est = None
+
+        # Turning movements: sampler knobs + per-feed aggregate state. The
+        # aggregate lives here (one CoreModule per feed) and is read by
+        # the inference worker's per-frame metrics merge. "mv_path" is
+        # stripped from the track dict at expiry so a recycled id can't
+        # inherit a path.
+        self._mv_cfg = config.get("turning_movements", {}) or {}
+        self._mv_enabled = bool(self._mv_cfg.get("enabled", True)) and sample_trajectory is not None
+        self._mv_counts: Dict[str, int] = {m: 0 for m in MOVEMENTS}
+        self._mv_lane_counts: Dict[str, int] = {}
+        self._mv_total = 0
+        self._mv_recent: List[Dict[str, Any]] = []
         if self._cm_cfg.get("compensation_enabled", True) and GlobalMotionEstimator is not None:
             try:
                 self._motion_est = GlobalMotionEstimator(
@@ -1018,6 +1041,17 @@ class CoreModule:
                 # the hysteresis vote; stale tids pruned below the loop.
                 self._assign_lane_band(track, frame.shape[1], frame.shape[0], tid)
 
+                # Turning movements: keep a distance-throttled centroid
+                # trail on the tracker's persistent dict (bounded, cheap --
+                # one distance check per active track). Classification runs
+                # once at expiry in _on_track_expired.
+                if self._mv_enabled and sample_trajectory is not None:
+                    sample_trajectory(
+                        track, current_time,
+                        min_dist_px=float(self._mv_cfg.get("sample_min_dist_px", 25.0)),
+                        max_len=int(self._mv_cfg.get("max_path_len", 160)),
+                    )
+
                 # Filtering for visualisation
                 if track["status"] == "active":
                     vis_tracks[tid] = track
@@ -1100,6 +1134,20 @@ class CoreModule:
             self._detect_stage_totals = {k: 0.0 for k in _sub}
 
         return vis_tracks, self.cached_lane_boundaries, self.last_detected_lane_lines
+
+    def movement_metrics(self) -> Dict[str, Any]:
+        """Per-feed turning-movement aggregate (read by the inference
+        worker's per-frame metrics merge; rides feed_metrics.extra via
+        planning_metrics). Empty-shape when disabled or nothing expired
+        yet, so the consumer's dict merge is unconditional."""
+        if not self._mv_enabled:
+            return {}
+        return {
+            "total": self._mv_total,
+            "by_movement": dict(self._mv_counts),
+            "by_lane_transition": dict(self._mv_lane_counts),
+            "recent": [dict(r) for r in self._mv_recent],
+        }
 
     def _locate_plate_region(self, roi) -> Optional[tuple]:
         """Locate the license-plate sub-rectangle inside a vehicle crop.
@@ -1339,6 +1387,50 @@ class CoreModule:
             if not summary["track_id"]:
                 return
             self.db_queue.put_nowait({"type": "track_summary", "data": summary})
+
+            # Turning movements: classify the completed path ONCE per
+            # expired track (pure predicates; never raises). Feeds the
+            # movements table + the per-feed aggregate the worker merges
+            # into feed_metrics.
+            if self._mv_enabled and self.db_queue and classify_trajectory is not None:
+                try:
+                    mv = classify_trajectory(
+                        track.get("mv_path"),
+                        min_samples=int(self._mv_cfg.get("min_samples", 4)),
+                        min_chord_px=float(self._mv_cfg.get("min_chord_px", 25.0)),
+                        through_max_deg=float(self._mv_cfg.get("through_max_deg", 30.0)),
+                        u_turn_min_deg=float(self._mv_cfg.get("u_turn_min_deg", 120.0)),
+                    )
+                    if mv is not None:
+                        self._mv_total += 1
+                        self._mv_counts[mv["movement"]] = self._mv_counts.get(mv["movement"], 0) + 1
+                        lane_key = "{}->{}".format(
+                            mv.get("from_lane") if mv.get("from_lane") is not None else "?",
+                            mv.get("to_lane") if mv.get("to_lane") is not None else "?",
+                        )
+                        self._mv_lane_counts[lane_key] = self._mv_lane_counts.get(lane_key, 0) + 1
+                        rec = {
+                            "feed_id": self.feed_id,
+                            "track_id": summary["track_id"],
+                            "global_vehicle_id": summary["global_vehicle_id"],
+                            "class_id": summary["class_id"],
+                            "class_name": summary["class_name"],
+                            "last_seen": summary["last_seen"],
+                            "movement": mv["movement"],
+                            "turn_deg": mv["turn_deg"],
+                            "from_lane": mv["from_lane"],
+                            "to_lane": mv["to_lane"],
+                            "chord_px": mv["chord_px"],
+                            "path_px": mv["path_px"],
+                            "samples": mv["samples"],
+                        }
+                        self._mv_recent.append(rec)
+                        if len(self._mv_recent) > 20:
+                            del self._mv_recent[:-20]
+                        self.db_queue.put_nowait({"type": "movement", "data": rec})
+                except Exception as e:
+                    logger.debug(f"[{self.feed_id}] movement classify failed: {e}")
+            track.pop("mv_path", None)
         except queue.Full:
             # Derived data; never stall the tracker on a full DB queue.
             pass

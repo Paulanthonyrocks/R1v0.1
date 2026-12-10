@@ -36,6 +36,7 @@ from app.websocket.connection_manager import ConnectionManager
 from app.services.traffic_signal_service import TrafficSignalService
 from app.services.notification_service import NotificationService
 from app.models.traffic import IncidentTypeEnum, IncidentSeverityEnum
+from app.utils.safety_rates import ttc_severity
 
 
 from app.services.safety_monitor import SafetyMonitor
@@ -263,6 +264,8 @@ class AnalyticsService:
                     "speeding": IncidentTypeEnum.SPEEDING,
                     "illegal_parking": IncidentTypeEnum.ILLEGAL_PARKING,
                     "collision": IncidentTypeEnum.ACCIDENT,
+                    # VRU near-miss is the Vision-Zero tier: it now has a type.
+                    "vru_near_miss": IncidentTypeEnum.PEDESTRIAN_HAZARD,
                 }
                 try:
                     await self._incident_manager.create_incident(
@@ -322,7 +325,71 @@ class AnalyticsService:
                     )
                 except Exception as e_se:
                     logger.warning(f"Failed to persist safety events for {feed_id}: {e_se}")
-        
+
+        # VRU near-miss pairs: persist each as a RAW safety event with a
+        # per-pair cooldown (feed_id, vru class, vehicle id). Sits at FUNCTION
+        # level on purpose -- it is ANOMALY-driven, not vehicle-driven, so it
+        # must not be gated on the safety-monitor block above. The anomaly
+        # incident path (above) stays feed-rate-limited by design; this raw
+        # stream is what makes per-1000-exposure conflict rates computable
+        # (the Vision-Zero / equity tier of the safety analytics).
+        vru_cfg = self.config.get("vru_analysis", {}) or {}
+        if vru_cfg.get("persist_pair_events", True):
+            pair_rows = []
+            pair_state = getattr(self, "_vru_pair_last_seen", None)
+            if pair_state is None:
+                pair_state = {}
+                self._vru_pair_last_seen = pair_state
+            pair_cd = float(vru_cfg.get("pair_cooldown_seconds", 10.0))
+            for anomaly in anomalies:
+                if anomaly.get("type") != "vru_near_miss":
+                    continue
+                for ev in (anomaly.get("events") or []):
+                    try:
+                        vid = ev.get("vehicle_id")
+                        vru_class = ev.get("vru_class") or "vru"
+                        if not vid:
+                            continue
+                        key = (feed_id, str(vru_class), str(vid))
+                        if now - pair_state.get(key, 0.0) < pair_cd:
+                            continue
+                        pair_state[key] = now
+                        pair_rows.append({
+                            "timestamp": float(anomaly.get("timestamp", now)),
+                            "feed_id": feed_id,
+                            "subtype": "vru_near_miss",
+                            "severity": ttc_severity(ev.get("ttc_sec")),
+                            "vehicle_id": str(vid),
+                            "description": (
+                                f"VRU near-miss: {vru_class} vs vehicle {vid} "
+                                f"ttc={ev.get('ttc_sec')}s dist={ev.get('min_dist_px')}px"
+                            ),
+                            "meta": {
+                                "vru_class": vru_class,
+                                "vehicle_id": str(vid),
+                                "ttc_sec": ev.get("ttc_sec"),
+                                "min_dist_px": ev.get("min_dist_px"),
+                            },
+                            "incident_id": None,
+                            "incident_created": 0,
+                        })
+                    except Exception:
+                        continue
+            # Bound memory: prune stale pair keys IN PLACE (the local reference
+            # must keep pointing at the live dict so this call's writes are not
+            # orphaned by a reassignment).
+            if len(pair_state) > 10000:
+                cutoff_ts = now - max(pair_cd * 10, 600.0)
+                for k in [k for k, t in pair_state.items() if t < cutoff_ts]:
+                    del pair_state[k]
+            if pair_rows and hasattr(self._db_manager, "insert_safety_events_batch"):
+                try:
+                    await asyncio.to_thread(
+                        self._db_manager.insert_safety_events_batch, pair_rows
+                    )
+                except Exception as e_se:
+                    logger.warning(f"Failed to persist VRU near-miss events for {feed_id}: {e_se}")
+
         # Include calibration status in metrics for frontend HUD
         if self._safety_monitor:
             metrics["calibration"] = self._safety_monitor.lane_calibrator.get_calibration_status(feed_id)

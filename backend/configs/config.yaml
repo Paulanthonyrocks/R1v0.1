@@ -73,6 +73,11 @@ database:
   cache_size: 128
   chunk_size: 100
   db_path: backend/data/vehicle.db
+  # Planning-tier rollups (metrics_rollups): rows expiring past
+  # retention_days are aggregated into 15-min buckets BEFORE the prune
+  # deletes them, so count/speed/turn-movement history outlives the raw
+  # window. Read path merges rollups (old) + raw feed_metrics (recent).
+  rollup_bucket_seconds: 900
   schema:
     car_color: TEXT
     car_model: TEXT
@@ -978,6 +983,15 @@ vru_analysis:
   near_miss_dist_threshold_px: 60.0
   # Per-feed cooldown (seconds) between emitted vru_near_miss anomalies.
   feed_cooldown_seconds: 30.0
+  # Persist every near-miss PAIR into the raw safety_events stream
+  # (subtype=vru_near_miss, meta carries vru_class/ttc_sec/min_dist_px),
+  # not just the feed-capped anomaly -> PEDESTRIAN_HAZARD incident. This
+  # raw stream is what makes per-1000-exposure conflict rates computable
+  # (the Vision-Zero / equity tier). pair_cooldown_seconds dedupes the
+  # same (feed, vru class, vehicle) pair so a lingering conflict writes
+  # one row per window, not one per frame.
+  persist_pair_events: true
+  pair_cooldown_seconds: 10.0
 # Vehicle-vehicle tailgating: same-lane pairs where the follower is closing on
 # the leader with TTC below the threshold. Pure pixel-space kinematics per
 # frame (app/services/tailgating.py), emitted as a "tailgating" anomaly at
@@ -1017,6 +1031,42 @@ collision_detection:
   stopped_speed_kmh: 5.0
   feed_cooldown_seconds: 120.0
   max_events: 3
+# Headway analysis: same-lane following distance between consecutive
+# vehicles (app/services/headway.py). Companion to tailgating -- tailgating
+# fires only on an actively CLOSING pair below a TTC threshold; headway
+# also measures the steady-following state (gap held, closing ~= 0, the
+# congested norm) and aggregates per-lane gap/headway-time so tight traffic
+# is visible in metrics without minting incidents. Metrics-only: no
+# anomalies, no cooldowns. gap_threshold_px counts a violating pair when
+# its bumper-to-bumper gap along the lane axis is narrower than this;
+# 40px at the 640x480 stream is ~6% of frame width -- tune after the
+# first live run (the per-lane distribution lands in feed_metrics.extra).
+headway:
+  enabled: true
+  gap_threshold_px: 40.0
+  # Follower speed along the lane axis below which no headway TIME is
+  # reported (the pair still counts for gap stats): avoids dividing by
+  # tracker-jitter velocities in a jam.
+  min_speed_px_s: 5.0
+  max_events: 5
+# Turning movements (capability-review play 5.1): classify each expired
+# track's observed path into through/left/right/u_turn (pixel-space,
+# no lane model needed -- lane bands supply approach/departure context).
+# Samples ride the tracker's own track dict (distance-throttled, capped),
+# so zero extra detection cost; classification runs ONCE at track expiry.
+# Persisted to the movements table (one row per completed movement) and
+# aggregated per feed into feed_metrics.extra. min_chord_px is the single
+# net-displacement floor: 25 accepts a tight u-turn (which returns near
+# its start) while still rejecting stationary creep (net < ~10px) and
+# eyeblink tracks that appear mid-frame.
+turning_movements:
+  enabled: true
+  sample_min_dist_px: 25.0
+  max_path_len: 160
+  min_samples: 4
+  min_chord_px: 25.0
+  through_max_deg: 30.0
+  u_turn_min_deg: 120.0
 # Temporal detection fusion (#6a): average/vote overlapping detections across
 # the last window_frames before tracking; high-confidence detections pass
 # through untouched. Pure post-filter on detector output (temporal_fusion.py).

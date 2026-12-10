@@ -23,6 +23,8 @@ _PLANNING_EXTRA_KEYS = (
     "high_density_lanes",
     "vru",
     "tailgating",
+    "headway",
+    "movements",
     "behavior_events",
     "collision",
     # Perception-quality batch: per-feed track quality / occlusion

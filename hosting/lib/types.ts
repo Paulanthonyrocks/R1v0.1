@@ -274,6 +274,24 @@ export interface LaneOverlayData {
   bounds?: number[];
 }
 
+// One classified turning movement (record shape from
+// app/services/movements.py, persisted in the movements table)
+export interface MovementRecord {
+  feed_id: string;
+  track_id: string;
+  global_vehicle_id?: string | null;
+  class_id?: number | null;
+  class_name?: string | null;
+  last_seen?: number;
+  movement: 'through' | 'left' | 'right' | 'u_turn';
+  turn_deg?: number;
+  from_lane?: number | null;
+  to_lane?: number | null;
+  chord_px?: number;
+  path_px?: number;
+  samples?: number;
+}
+
 export interface SurveillanceFeedMessage {
   total_vehicles?: number;
   average_speed_kmh?: number;
@@ -305,6 +323,30 @@ export interface SurveillanceFeedMessage {
     lane_changes_by_lane?: Record<string, number>;
   };
   collision?: { pairs?: number; overlaps?: number; collisions_frame?: number; collisions_total?: number };
+
+  // Headway analysis (app/services/headway.py): same-lane following distance
+  headway?: {
+    following_pairs?: number;            // consecutive same-lane vehicle pairs this frame
+    violations_frame?: number;           // pairs under headway.gap_threshold_px
+    violations_total?: number;           // per-feed cumulative
+    mean_gap_px?: number | null;         // mean bumper-to-bumper gap over violating pairs
+    lanes?: Record<string, {
+      following_pairs?: number;
+      mean_gap_px?: number | null;
+      min_gap_px?: number | null;
+      mean_headway_s?: number | null;
+      violations?: number;
+    }>;
+  };
+
+  // Turning movements (app/services/movements.py): per-feed aggregate owned by
+  // CoreModule, classified once per track at expiry (through/left/right/u_turn)
+  movements?: {
+    total?: number;
+    by_movement?: Record<'through' | 'left' | 'right' | 'u_turn', number>;
+    by_lane_transition?: Record<string, number>;  // "from->to" over known bands
+    recent?: MovementRecord[];
+  };
 
   // Perception-quality batch
   avg_track_quality?: number;      // mean 0..1 track quality over live tracks

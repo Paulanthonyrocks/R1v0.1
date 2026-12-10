@@ -27,6 +27,11 @@ class DatabaseConfig(BaseModel):
     query_timeout: int = 60
     cache_size: int = 128
     chunk_size: int = 100
+    # Planning-tier rollup bucket size (seconds). Read by DatabaseManager
+    # for prune-time rollups so count/speed/turn-movement history outlives
+    # the raw retention window. Declared here because `database` is a typed
+    # model: a YAML-only key would be silently dropped by pydantic.
+    rollup_bucket_seconds: int = 900
     schema_: Dict[str, str] = Field(..., alias='schema')
     timescaledb: Dict[str, Any] = {}
     model_config = ConfigDict(populate_by_name=True)
@@ -157,6 +162,8 @@ class AppConfig(BaseSettings):
     tailgating: Dict[str, Any] = {}
     behavior_events: Dict[str, Any] = {}
     collision_detection: Dict[str, Any] = {}
+    headway: Dict[str, Any] = {}
+    turning_movements: Dict[str, Any] = {}
     temporal_fusion: Dict[str, Any] = {}
     multi_scale: Dict[str, Any] = {}
     camera_motion: Dict[str, Any] = {}

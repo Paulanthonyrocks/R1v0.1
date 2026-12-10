@@ -1,157 +1,191 @@
 # R1v0.1 Improvement Backlog
 
 Living list. Checked = shipped + verified. Open = agreed, not yet done.
-Updated 2026-09-15. Evidence pointers are `path:line`-ish; verify before acting.
+Updated 2026-12-09 — reflects the Dec (12-07/08) code state; earlier entries
+re-verified against the current tree before crossing off.
 
 ## Done (live-proof outstanding where noted)
 
 - [x] Wrong-way lane gate + flow-log throttle (`app/services/safety_monitor.py`)
-- [x] Hard-brake threshold 6 -> 8 (`behavior_analysis.accel_threshold_mps2`)
+- [x] Hard-brake threshold 12.0 (`behavior_analysis.accel_threshold_mps2`)
 - [x] ReID gallery atomic save, pid-unique tmp (`app/services/reid_manager.py`)
 - [x] Tunnel password redaction in WS logs + jest test (`hosting/lib/api/backendBaseUrl.ts`)
 - [x] WS frame heartbeat sampled 1/300 (`hosting/lib/websocket/WebSocketClient.ts`)
 - [x] Signals honesty: paths, `get_all_signal_states`, str/enum phases, ACCEPTED member, [] + 503 unconfigured
-- [x] V2X incident broadcast wired (`incident_manager.py` 6b -> `V2XService.broadcast_directive`,
-  HIGH/CRITICAL only, type->directive map; disabled by default `v2x.enabled False`).
-  Live-proof pending next run (enable + UDP listener).
+- [x] V2X incident broadcast wired (`incident_manager.py` -> `V2XService.broadcast_directive`,
+  HIGH/CRITICAL only, type->directive map; disabled by default `v2x.enabled False`)
 - [x] Incidents PATCH undefined `db` fixed
 - [x] Predictive sidebar computed from live series; AIInsightsPanel drops signal prescription
 - [x] Retention watches `backend/data/snapshots`
 - [x] RouteHistoryPanel path, optimize 501, supported-areas []
 - [x] Weather/EventService gated on config; node broadcast default False
 - [x] batch_size 8 -> 2; per-detect + feed_manager/connection_manager logs demoted
-- [x] 6 dead config keys removed; prediction_scheduler default aligned False
+- [x] config-key drift purge: 6 dead keys removed; `accel_threshold_mps2` single-sourced
+  under `behavior_analysis` (top-level copy deleted 2026-08-17; new sections need the
+  matching AppConfig/or typed-model field or pydantic silently drops them)
 - [x] Lane bands 0..2 from ROI x-range (`lane_bands`, `CoreModule._assign_lane_band`)
 - [x] Sep-05/07 wrong-way hardening: max-speed ceiling 250px/s (ID-switch teleports),
--   confirm-frames 3 consecutive, cooldown on emission only (`safety_monitor.py`);
--   two-way per-band verdict + fast-attack/bounded-release streak (`lane_calibrator.py`);
--   lane id in WRONG_WAY log. Commits 763463e, 0367ca0, 97b9201.
+  confirm-frames 3 consecutive, cooldown on emission only (`safety_monitor.py`);
+  two-way per-band verdict + fast-attack/bounded-release streak (`lane_calibrator.py`);
+  lane id in WRONG_WAY log. Live-proof: 0 wrong-way flags Sep-15 68-min run (66
+  two_way=True flow verdicts, streak max 39/800).
 - [x] Snapshot storm gated three-deep: per-vehicle cooldown 300s + per-feed cap
--   6/min + severity floor HIGH (`snapshot_min_severity`, `incident_manager.py` step 7).
+  6/min + severity floor HIGH (`snapshot_min_severity`, `incident_manager.py` step 7).
+  Live-proof: 31 requested + 31 saved, 1:1 with decel incidents.
 - [x] SHM visibility + log hygiene: global-acquired/rel_set/missing in SHM-STATS,
--   pressure on free-fraction first (6000-slot pool kept deliberately, Sep-07 acq~2600
--   healthy); PONG race demoted to debug, feed-history error->warn, WS reconnect
--   notify-once (`feed_manager.py`, `ws.py`, `dashboard/page.tsx`, `WebSocketClient.ts`). Commits 7342acd, c8e87bc.
+  pressure on free-fraction first; PONG race demoted to debug, feed-history
+  error->warn, WS reconnect notify-once. Dec-03/04: SHM-STATS readability plus
+  WS RTT-degradation WARNING/INFO transitions, configurable inference-pool stop
+  grace (`feed_manager.inference_pool_stop_grace_seconds: 10`)
+- [x] Inference throughput closed (Sep-09/15): STAGE-TIMINGS + drop-cause split shipped;
+  68-min run closed it — batch_infer 13-18ms (GPU ~5% of frame cost, so batch=1 TRT
+  is NOT the limiter), track_post 30-54ms dominant, 5.0 fps/worker flat, 0 drops,
+  free 100%. Ceiling above 5fps ingest untested.
+- [x] Lane verification: bands 0..5 calibrate on all feeds, per-band judging,
+  per-track vote hysteresis (`lane_bands.hysteresis_frames: 3`), 0 wrong-way on the
+  68-min live proof. Decel note resolved: the -10.6/-12.2 incidents are the ~300s
+  sample-video LOOP replaying its brake scene under new track ids, not real braking
+  (clock-exact repetition + sub-second drift per pass = footage physics).
+- [x] SHM pool 4000 (Sep-15 tripwire passed: free 100% all run; revisit only with
+  new pressure data)
+- [x] ReID sync cost: `_sync_from_redis` = one pipeline round-trip + single batch
+  vstack + single lock hold (was O(N^2)); live-proof reid 0.5-3.3ms/frame, ~22k matches
+- [x] ReID gallery pruning: Redis gallery TTL 14400s + persisted-gallery prune
+  (`vehicle_detection.reid.db_prune_enabled/keep` -> `prune_reid_identities` via the
+  single-writer q:db_writes path)
+- [x] ReID warm start: one authority per boot (DB first, pickle fallback) — closes
+  the restart recognition gap (cold gallery + re-reg churn)
+- [x] Simulation service deletion verified (dead, zero inbound refs)
+- [x] Alerts RBAC + endpoints (delete/ack/get_by_id) fixed + alerts table widened +
+  migration backfills legacy narrow DBs
+- [x] Signal set_phase broadcast enum fixed (SIGNAL_STATE_UPDATE -> SIGNAL_UPDATE)
+- [x] Test gaps closed: signals router+service, incidents PATCH, weather/events skip
+  paths, supported-areas [] + optimize 501, predictive MAPE. Adjacent debt left:
+  agent_core circular import, personalized WithDb tz-naive datetimes (both still open).
+  test_dependencies.py removed (tested a dead helper).
+- [x] **Adaptive frame skipping SHIPPED** (was listed Open): scene-motion skip
+  (`inference.motion_skip`, downscaled-gray MAD < threshold -> passthrough) plus the
+  backlog-driven `performance.global_skip_factor` valve; deliberate skips counted in
+  `frames_skipped`, kept separate from load-shed `frames_dropped`
+- [x] **Track lifecycle quality SHIPPED** (was listed Open):
+  `app/utils/track_quality.py` — per-track 0..1 quality (confidence EMA + probation
+  hit ratio, decayed on miss), pairwise occlusion flags (`is_occluded`/`occluded_by`),
+  aggregates ride feed metrics (`avg_track_quality`/`low_quality_tracks`/`occluded_tracks`)
+  and feed_metrics.extra via planning_metrics
+- [x] **Per-feed health scoring SHIPPED** (was listed Open):
+  `app/utils/health_score.py` composite 0-100 score + grade (status/fps/drops/SHM
+  pressure/calibration/track-quality/camera-health), surfaced in health_service status
+- [x] **Temporal detection fusion SHIPPED** (was in suggestions.md):
+  `app/services/temporal_fusion.py` — cross-frame vote/average on low-confidence
+  detections (IoU >= 0.5 over a 3-frame window, min_support 2, high-conf pass-through);
+  wired in core_module before tracking; `temporal_fusion` config section, default on
+- [x] **Multi-scale detection SHIPPED (default OFF)**: `app/services/multiscale.py`
+  re-scans expanded crops around small/uncertain boxes and merges; the `multi_scale`
+  section ships `enabled: false` — turn on after measuring the throughput cost live
+- [x] **Camera-motion compensation SHIPPED**: `app/services/motion_comp.py` —
+  sparse optical-flow global motion subtracted from track velocities; cv2 lazily
+  imported; `camera_motion.compensation_enabled: true`
+- [x] SQLite resilience wave 2 on /kaggle: DELETE-journal forced on /kaggle paths
+  (no WAL mmap -> no corruption), corrupt-file quarantine + schema recreation, boot
+  and mid-run quick_check/integrity self-heal, ReID identity saves through the
+  single-writer db_writes queue
+- [x] Redis-bus failure edge declared: RedisHealth tracker + `/health` 503 on
+  degradation; outage logging throttled to state-change-only across the scaling monitor
+- [x] Orphaned inference slots fixed (scale_pool recomputes the full slot map):
+  the slot-2 no-consumer case that drained SHM into the decode-shed storm
+- [x] Detection-quality funnel counters (dets_raw/dets_after_roi/dets_postproc) ride
+  feed_metrics.extra so detector tuning has DB evidence
+- [x] Churn telemetry + snapshot sidecar privacy masking (`.boxes.json` written at
+  the snapshot_saved control point; PrivacyService masks bundle copies)
+- [x] Data-collection expansion (Dec-08): /travel-times routes merged (one
+  registration each: persisted-first + compute fallback), expansion writer batch
+  loop hardened (failed items re-enqueue, per-stream failure isolation), analytics
+  buffer flushed on shutdown
+- [x] **Headway analysis SHIPPED (Dec-09)**: `app/services/headway.py` — same-lane
+  following distance between consecutive vehicles (pixel-space bumper gap on the
+  lane's flow axis + headway time at the follower's own speed). Companion — not a
+  duplicate — of tailgating: also reports the STEADY-following state the TTC gate
+  never sees, and aggregates per-lane gap/headway distributions. Metrics-only (no
+  anomalies/cooldowns — tailgating owns the incident path); enabled by default,
+  rides feed_metrics.extra via planning_metrics. 17 unit tests green (local).
+- [x] **Turning-movement counts SHIPPED (Dec-09, capability-review play 5.1)**:
+  `app/services/movements.py` — distance-throttled centroid sampler on the
+  tracker's own track dict + a pure classifier run ONCE per track at
+  on_track_expired (through/left/right/u_turn from the signed turn between
+  first and last heading, with from_lane/to_lane from the positional bands).
+  Full stack: movements table (SQLite; prune-covered, indexed on
+  feed_id+movement), q:db_writes "movement" message type handled in BOTH the
+  writer's main loop and its shutdown drain, per-feed aggregate in
+  combined_metrics (rides feed_metrics.extra), read path
+  `GET /api/v1/analytics/movements` (`get_movement_summary` + provenance
+  block), and frontend types (MovementRecord / headway / movements on
+  SurveillanceFeedMessage). 15 unit tests green; DB write+read tiers proven
+  end-to-end against a real SQLite file locally (not live-run proof).
+- [x] **VRU conflict stream + Vision-Zero tier SHIPPED (Dec-09, review §5.4)**:
+  near-miss events were live-only metrics debounced into PEDESTRIAN_HAZARD
+  incidents — the raw pair stream behind conflict RATES never persisted. Now:
+  the worker's vru_near_miss anomaly carries the frame's pair events; the
+  analytics service persists each pair into safety_events (subtype
+  vru_near_miss, meta = vru_class/ttc_sec/min_dist_px) with a per-pair
+  cooldown (`vru_analysis.persist_pair_events`, `pair_cooldown_seconds: 10`)
+  and a bounded in-place pruned pair map; read path
+  `GET /api/v1/analytics/safety/vru` (`app/utils/safety_rates.py` +
+  `get_vru_conflict_summary`) reports per-feed / per-class / TTC-severity
+  counts, worst-conflict vehicles, and exposure-normalized
+  conflicts-per-1000-VRU (exposure = mean VRU counts from feed_metrics.extra,
+  feed-filtered to the same entity as the conflicts). Pixel-space provenance
+  carried on every response. 12 unit tests green; DB + analytics tiers proven
+  end-to-end on real SQLite with the real AnalyticsService (a probe caught the
+  block's placement inside the `if vehicles and self._safety_monitor` gate —
+  it is anomaly-driven and was moved to function level).
 
 ## Open — in ROI order
 
-1. Inference throughput (Sep-09 38-min run, root-caused from backend_main.log):
-   TRT engine WAS built and loaded on all 4 workers (13:10:57, "TensorRT engine
-   loaded successfully") — "TRT unbuilt" was stale. Engine REBUILT Sep-09 17:20
-   (export output verified: FP16, imgsz 960, input (1,3,960,960), 138.9MB,
-   clean build) — BUT SAME RECIPE batch=1, so throughput unchanged; the rebuild
-   alone does not move fps. The bottleneck is structural: static-batch-1 TRT
-   engine forces per-frame inference (inference_worker.py clamps batch_size=1
-   when is_trt_engine, so the batch 8->2 config is bypassed under TRT), each
-   forward is a 960x960 fp16 pass. Per-feed worker cost differs by scene:
-   W0/Feed_1 lifetime 3.25 fps, W1/Feed_2 3.46, W2/Feed_3 4.98 — yet W2 SHARES
-   GPU0 with W0, so GPU contention is ruled out; Feed_1's scene (most
-   vehicles/tracks) is the cost. GPU split: W0+W2 -> GPU0, W1+idle W3 -> GPU1.
-   KEY IMPLICATION: a T4 does a 960 fp16 yolov8n forward in ~10-15ms; at
-   3.25 fps (~310ms/frame) the GPU forward is ~5% of per-frame cost — the
-   limiter is CPU-side (decode/tracking/ReID/serialize), so a bigger batch
-   engine alone won't fix it either.
-   Consequence: workers deliver ~6.7-11.7 fps combined vs 15 ingested -> SHM
-   backlog grows all run (free 98.8% -> 49% by 13:29, acq ~3050) until slot
-   queues cap, then drops: W0 1298, W1 841 (both "SHM recycled" class), W2 0.
-   Note the fps "sag to 2.3" is the accumulation onset, not decay: fps was
-   ~3.5-3.9 from minute 1 on W0; drops start 13:39 when the backlog saturates.
-   SHIPPED instrumentation (Sep-09): (i) frames_dropped split by cause in
-   METRICS — drops_shm_recycled (worker slow), drops_output_full
-   (result-processor slow), drops_other (ingestion pressure/shed) —
-   worker_utils.py WorkerMetrics + all 8 increment sites (inference_worker
-   261/862/1407, ingestion_worker 462/505/592/616/659) + added to
-   result_processor _NON_SMOOTHED_METRIC_KEYS (monotonic; EMA would corrupt);
-   (ii) per-stage timing: STAGE-TIMINGS INFO line every 30s per worker
-   (shm_read_decode / batch_infer / track_post / reid / forward, ms/frame) —
-   the next run attributes the ~300ms/frame directly instead of guessing.
-   Also: incident log lines now carry feed id (incident_manager.py:234).
-   ROI fixes: (a) re-export engine with dynamic batch axis + raise
-   inference.batch_size — but see KEY IMPLICATION, GPU forward is not the
-   limiter; (b) feed cost is scene-driven, slot/worker rebalancing gains
-   little; (c) read the new STAGE-TIMINGS + drop-split from the next run
-   BEFORE any further tuning. Never commit the .engine (.gitignore now
-   covers *.engine/*.onnx — it did NOT before, and a pushed 139MB engine
-   would break the auto-commit deploy loop).
-   Sep-15 68-min run closes the loop: batch_infer 13-18ms (GPU forward ~5%,
-   KEY IMPLICATION confirmed), track_post 30-54ms dominant (finalize ~12-16 +
-   reid_assoc ~13-20 per TRACK-SUBSTAGES). Lifetime fps 5.0 flat all workers,
-   0 drops in all classes, SHM free 100% all run. Closure is conditional on
-   5fps ingest — ceiling above that untested; re-check the drop split first.
-2. Lane verification (Sep-09 4h live run: VERIFIED working as designed): bands 0..5
-   all calibrate on all 3 feeds (conf 0.8-0.99), per-band judging active, two-way
-   suppression fired 24 skips with 0 wrong-way flags and 0 false storms (vs 324
-   ID-switch flags Sep-07 — confirm-3 + 250px ceiling + verdict hold).
-   Streak cap holds at 800. SHM 99->54->54% free, 0 drops, 0 pressure warnings
-   (6000-slot call validated, acq~2756). ReID 13871 matches / 20 regs. 0 errors
-   live (the 97 audit + 8 unhandled + Redis-refused lines in the file are local
-   pytest noise appended 09:00-09:16, not Kaggle).
-   Remaining geometry work: per-track vote hysteresis SHIPPED
-   (`lane_bands.hysteresis_frames: 3`, `CoreModule._assign_lane_band` + vote
-   pruning; single-frame flicker never reaches track["lane"], occlusion keeps
-   committed lane). 8 unit tests green. Live-proof DONE Sep-15 68-min run:
-   0 wrong-way flags.
-   Second confirmation (Sep-09 38-min run, 13:10-13:49, clean SIGINT shutdown):
-   0 ERROR lines, 0 WRONG_WAY incidents, 66 two_way=True flow verdicts
-   (conf 0.81-1.00), streak cap holding at 800 with bounded release observed
-   (800 -> 373), flow-log throttle at 115 sampled lines.
-   Decel note: RESOLVED — not a bug. Sep-09 38-min run: 12 incidents on two
-   clock series, ~301s apart (13:14:19 +5:01 steps of -10.6; 13:32:36 +5:01 of
-   -12.2; one -10.2). Feed start 13:11:02 -> first hits at +197s / +1294s = 300s
-   video-loop offsets. The sample videos are ~300s long and LOOP: the same two
-   braking scenes replay every pass with new track ids (10s per-vehicle cooldown
-   can't dedupe across loops), deterministic frames -> identical quantized
-   accel values on a clock. Real braking never repeats identical values on a
-   5-min clock; looping footage does. Confirmed both series' offsets mod 300s
-   drift only +0.1s/pass (197.3, 198.5, 199.5... and 94.4, 94.8, 95.8...) —
-   a code timer would hold constant; a loop drifts with pipeline jitter.
-   No code change needed. On real cameras this signature disappears.
-   Re-confirmed Sep-15 68-min run: 31 sudden-decel (Feed_1 x15 + Feed_2 x16,
-   Feed_3 x0, the only real incidents), ~5:01 alternating clock, repeating
-   quantized values — same loop signature. Lane side same run: 0 WRONG_WAY
-   over 207 flow lines, lanes 0-5 all live (22/59/52/18/38/18), streak max
-   39/800, all verdicts two_way=False (suppression path unexercised — no
-   two-way scenes this run).
-- [x] Snapshot severity-gating: `request_snapshot` fires on high/critical only
--   (`incident_management.snapshot_min_severity: HIGH`, `incident_manager.py` step 7).
--   Cooldown (300s/vehicle) + cap (6/feed/min) underneath. Live-proof DONE
-   Sep-15: 31 requested + 31 saved, 1:1 with decel incidents, no storm.
-4. SHM pool: 6000 -> 4000 Sep-10 (config.yaml comment: steady-state acq ~3030
-   left half the pool standing headroom; frees ~3GB tmpfs; tripwire = revert
-   to 4800 if free < 25% or skip-decode latches). Sep-15 tripwire PASSED: free
-   100% all run, orphan/missing/drops 0. acq 0-2 (gbl) is REAL, not a counter
-   bug — SHM-STATS reads Redis SET sizes cross-process (`feed_manager.py:1766`);
-   workers genuinely hold ~nothing at 5fps ingest (no backlog; the ~2600-3050
-   era was pre decode-shed + pre reid fast-path). Revisit only with new pressure data.
-5. ReID sync cost: `_sync_from_redis` now ONE pipeline round-trip + single
-   batch vstack + single lock hold (was 2N round-trips + vstack-per-id, O(N^2)).
-   Per-id decode guarded (corrupt emb skipped, rest still merge); missing-data
-   ids re-pull cheaply each interval, same as before. Live-proof DONE Sep-15:
-   reid stage 0.5-3.3ms/frame, gallery 39-53, ~22k matches, no stall.
-   Still open (optional): single-owner pickle save (DB already source of truth).
-- [x] Unreachable-backend fiction cleared: SimulationService deleted (dead, zero
--   inbound refs verified); proactive suggestion docstring honest (frequency nudge,
--   not traffic-aware — impl itself is real DB-backed code).
-- [x] Alerts RBAC TODOs removed (both endpoints already enforce get_current_admin).
-- [x] Alert endpoints un-broken: delete/ack/get_by_id were 500s (methods missing on
--   DatabaseManager) — implemented + alerts table widened to the schema the code
--   already assumed + migration backfills legacy narrow DBs on restart.
-- [x] Signal set_phase success path un-broken: broadcast used nonexistent
--   SIGNAL_STATE_UPDATE enum (accepted commands returned ERROR) → SIGNAL_UPDATE.
-- [x] Test gaps closed: signals router+service, incidents PATCH, weather/events skip
--   paths, supported-areas [] + optimize 501, predictive MAPE (extracted pure fn +
--   jest). 29 backend + 10 jest green here. Adjacent pre-existing, left: agent_core
--   circular import, test_dependencies stale import, personalized WithDb tz-naive
--   datetimes (outside the listed gaps; personalized test file at least collects now).
-7. Providers to wire (project-scale, not tasks): real signal controller URL, road network
-   for optimize, event/weather api_urls. Until then: 501/[]/skipped honesty holds.
-8. Parked correctly, revisit with new inputs: OCR/Gemini flip (needs legible plates),
-   anomaly model, file_watcher, TimescaleDB/Mongo.
-9. Test gaps: closed (see Done). test_dependencies.py removed (tested a dead
-   helper, zero surviving refs). Remaining suite debt is outside the listed gaps
-   (agent_core circular import, personalized WithDb tz-naive).
-10. Minor: alerts RBAC TODOs removed (done above); node_congestion_broadcast now fixed,
-    watch for recurrence of top-level-vs-nested flag reads.
+1. Inference throughput: CLOSED Sep-15 (68-min run: batch_infer 13-18ms, 5.0 fps/worker,
+   0 drops, free 100%). Only re-open if a future run ingests > 5fps: read the drop-cause
+   split + STAGE-TIMINGS from THAT run first (track_post dominated the frame; a
+   bigger-batch engine trades against it, not instead of it).
+2. Suite debt (local-verifiable — no venv on this box; verify on the host):
+   agent_core circular import; personalized WithDb tz-naive datetimes. Both named in
+   the Done test-gaps entry and left by design; fix before the next pytest sweep.
+3. Perception-quality follow-ups still unbuilt (from suggestions.md, no new models
+   needed): (a) super-resolution preprocessing before OCR plate crops (Real-ESRGAN
+   distilled); (b) multi-frame plate aggregation — accumulate the best N sharpest
+   crops per track, OCR all, majority-vote characters; (c) confidence-gated plate
+   writes (only overwrite plate text above a threshold). ~2x OCR accuracy on real
+   footage; blocked in practice on legible plates (ocr_engine.enabled stays false on
+   the 640x480 samples — see item 5).
+4. Model improvement loop (hard negative mining): sample frames whose detection
+   confidence sits in the low/high band for later human review + fine-tune. The
+   dets_raw/dets_after_roi/dets_postproc funnel counters already ride feed_metrics,
+   so the DB sample source exists; the sampler itself is unbuilt.
+5. Parked correctly, revisit with new inputs: OCR/Gemini flip (needs legible plates
+   or a plate recognizer), anomaly model, file_watcher, TimescaleDB/Mongo,
+   multi_scale enable (false until throughput-cost measured live).
+6. Providers to wire (project-scale, not tasks): real signal controller URL, road
+   network for optimize (`app/ml/route_optimizer.py:49` TODO — still returns a stub),
+   event/weather api_urls. Until then: 501/[]/skipped honesty holds.
+7. Live-proof outstanding: headway per-lane distributions (first run with
+   `headway.enabled: true` decides whether gap_threshold_px=40 needs re-tuning);
+   turning-movement ratios on the sample loops (min_chord_px 25 + through_max_deg
+   30 pick the classifiers' tolerance — the loop replays may skew);
+   ReID warm-start authority (DB-first vs pickle) observed end-to-end after a restart.
+8. Planning datamart tier (capability review Tier 2) — rollups + export SHIPPED
+   (Dec-09): `app/utils/rollups.py` pure shaping + `metrics_rollups` table fed by
+   `rollup_expired_metrics`, which now runs at the TOP of every prune cycle so
+   expiring rows are aggregated into 15-min buckets BEFORE the delete (feed_metrics
+   was also never in the prune targets before — it grew unbounded; now added).
+   Read side `GET /api/v1/analytics/count-matrix` merges rollups (old) + raw
+   feed_metrics (recent) with no double counting, plus `/api/v1/analytics/count-matrix.csv`
+   planner-native CSV. 13 unit tests green; DB write+read tiers proven end-to-end on
+   real SQLite (a scratch probe caught a real column bug: the rollup query read
+   `last_seen` but the movements table column is `timestamp` — fixed).
+   Still open: per-class/lane matrices as first-class CSV columns (they ride the JSON
+   `buckets[].per_lane/per_class` today) and corridor GeoJSON export (needs the road
+   registry join).
+9. Network-level VRU reporting beyond a single feed (cross-feed conflict
+   hotspots / equity overlays on the road registry) and VRU counts in the
+   rollup tier (the exposure denominator is raw-window-only today).
 
 ## Standing deploy recipe (Kaggle)
 

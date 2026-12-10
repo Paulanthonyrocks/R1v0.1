@@ -8,7 +8,7 @@ import os
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
 from tenacity import (
     retry,
     wait_exponential,
@@ -124,6 +124,12 @@ class DatabaseManager:
         self._journal_mode: Optional[str] = None
         self._journal_forced = False
         self._last_quick_check = 0.0
+        # Planning-tier rollup bucket (seconds) for prune-time aggregation;
+        # declared on DatabaseConfig so it survives pydantic validation.
+        self.rollup_bucket_seconds = int(
+            (config.get("database", {}) or {}).get("rollup_bucket_seconds", 900)
+            or 900
+        )
 
         # Initialize databases
         if self.sqlite_db_path:
@@ -1052,6 +1058,58 @@ class DatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_fh_timestamp ON feed_health(timestamp DESC);"
         )
 
+        # movements: one row per completed turning movement (left/right/
+        # through/u_turn), classified at track expiry by CoreModule from
+        # the observed centroid path (capability-review play 5.1). This
+        # is the datamart tier turning-movement counts live in; the
+        # per-feed aggregate also rides feed_metrics.extra for the live
+        # dashboard.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS movements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                feed_id TEXT,
+                track_id TEXT,
+                global_vehicle_id TEXT,
+                class_id INTEGER,
+                class_name TEXT,
+                movement TEXT,
+                turn_deg REAL,
+                from_lane INTEGER,
+                to_lane INTEGER,
+                chord_px REAL,
+                path_px REAL,
+                samples INTEGER,
+                directness REAL,
+                duration_s REAL)""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mv_timestamp ON movements(timestamp DESC);"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mv_feed_movement ON movements(feed_id, movement);"
+        )
+
+        # metrics_rollups: the planning tier that survives the 7-day raw
+        # prune. One row per (15-min bucket, feed), written by
+        # rollup_expired_metrics immediately before prune_old_data deletes
+        # the raw rows, so hourly/daily/seasonal history outlives the raw
+        # window (capability-review Tier 2, item 8). movements/safety JSON
+        # ride along as that bucket's turn-ratio and event counts.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS metrics_rollups (
+                bucket_ts INTEGER NOT NULL,
+                feed_id TEXT NOT NULL,
+                samples INTEGER DEFAULT 0,
+                vehicles_avg REAL,
+                speed_avg REAL,
+                congestion_avg REAL,
+                per_lane TEXT,
+                per_class TEXT,
+                movements TEXT,
+                safety TEXT,
+                PRIMARY KEY (bucket_ts, feed_id))""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mr_ts ON metrics_rollups(bucket_ts DESC);"
+        )
+
         # weather_observations: one row per fresh WeatherService fetch per
         # location (cache misses only, TTL-bounded). Enables weather-vs-
         # congestion correlation; weather was previously never stored.
@@ -1085,23 +1143,137 @@ class DatabaseManager:
         self.mongo_client = None
         self.mongo_db = None
 
-    def prune_old_data(self, retention_days: int = 7) -> int:
+    def rollup_expired_metrics(self, retention_days: int = 7,
+                               bucket_seconds: int = 900) -> int:
+        """Aggregate raw rows ABOUT to be pruned into metrics_rollups.
+
+        Runs immediately before prune_old_data's deletes (the prune worker
+        calls this first): feed_metrics rows older than the raw cutoff are
+        aggregated per (bucket, feed) -- vehicles/speed/congestion means,
+        per-lane and per-class means, the bucket's movement counts and
+        safety-event counts -- and INSERT OR REPLACE'd into the rollups
+        table, so history survives the raw delete. The rollup and the raw
+        window never overlap by construction (rollup rows only cover rows
+        the prune is about to delete), which keeps the read side's merge
+        double-count-free.
+
+        Returns the number of rollup rows written. Never raises: a
+        rollup failure must not block the prune.
+        """
+        from app.utils.rollups import (
+            build_metrics_rollup_rows, build_movement_rollup, build_safety_rollup,
+        )
+        cutoff = time.time() - (max(1, int(retention_days)) * 24 * 3600)
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT * FROM feed_metrics WHERE timestamp < ?",
+                                   (cutoff,))
+                    raw_rows = []
+                    for r in cursor.fetchall():
+                        d = dict(r)
+                        extra = d.get("extra")
+                        if isinstance(extra, str) and extra:
+                            try:
+                                d["extra"] = json.loads(extra)
+                            except ValueError:
+                                d["extra"] = None
+                        raw_rows.append(d)
+                    cursor.execute("SELECT * FROM movements WHERE timestamp < ?",
+                                   (cutoff,))
+                    mv_rows = [dict(r) for r in cursor.fetchall()]
+                    cursor.execute("SELECT * FROM safety_events WHERE timestamp < ?",
+                                   (cutoff,))
+                    se_rows = [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"Rollup read of expired rows failed: {e}")
+            return 0
+        if not raw_rows and not mv_rows and not se_rows:
+            return 0
+
+        rollup_rows = build_metrics_rollup_rows(raw_rows, bucket_seconds)
+        mv_counts = build_movement_rollup(mv_rows, bucket_seconds)
+        se_counts = build_safety_rollup(se_rows, bucket_seconds)
+        # Seed rollup entries for feeds that only have movements/safety in
+        # the expired window (a metrics-less bucket still carries counts).
+        merged: Dict[Tuple[int, str], Dict[str, Any]] = {}
+        for r in rollup_rows:
+            merged[(r["bucket_ts"], r["feed_id"])] = r
+        for key, counts in mv_counts.items():
+            entry = merged.setdefault(key, {
+                "bucket_ts": key[0], "feed_id": key[1], "samples": 0,
+                "vehicles_avg": None, "speed_avg": None, "congestion_avg": None,
+                "per_lane": {}, "per_class": {}, "movements": {},
+            })
+            for mv_k, mv_v in counts.items():
+                entry["movements"][mv_k] = entry["movements"].get(mv_k, 0) + mv_v
+        for key, counts in se_counts.items():
+            entry = merged.setdefault(key, {
+                "bucket_ts": key[0], "feed_id": key[1], "samples": 0,
+                "vehicles_avg": None, "speed_avg": None, "congestion_avg": None,
+                "per_lane": {}, "per_class": {}, "movements": {},
+            })
+            entry["safety"] = dict(counts)
+
+        sql = """INSERT OR REPLACE INTO metrics_rollups (
+            bucket_ts, feed_id, samples, vehicles_avg, speed_avg,
+            congestion_avg, per_lane, per_class, movements, safety
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)"""
+        params = []
+        for r in merged.values():
+            params.append((
+                int(r["bucket_ts"]), str(r["feed_id"]), int(r.get("samples") or 0),
+                r.get("vehicles_avg"), r.get("speed_avg"), r.get("congestion_avg"),
+                json.dumps(r.get("per_lane") or {}),
+                json.dumps(r.get("per_class") or {}),
+                json.dumps(r.get("movements") or {}),
+                json.dumps(r.get("safety") or {}),
+            ))
+        if not params:
+            return 0
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    conn.executemany(sql, params)
+                    conn.commit()
+            logger.info(
+                f"Rolled up {len(params)} expired bucket rows into metrics_rollups "
+                f"(retention={retention_days}d, bucket={bucket_seconds}s): "
+                f"{len(raw_rows)} metrics / {len(mv_rows)} movements / {len(se_rows)} safety rows preserved"
+            )
+            return len(params)
+        except Exception as e:
+            logger.error(f"Failed to write metrics_rollups: {e}")
+            return 0
+
+    def prune_old_data(self, retention_days: int = 7,
+                       bucket_seconds: Optional[int] = None) -> int:
         """Prunes time-series tables older than the specified number of days.
 
         vehicle_tracks (original) plus the 2026-12 expansion tables
         (location_metrics, track_summaries, safety_events, feed_health,
-        weather_observations) so a long-running box cannot grow them without
-        bound. Each DELETE is independent: a failure on one table is logged
-        and the rest still run.
+        weather_observations, movements) so a long-running box cannot grow
+        them without bound. Each DELETE is independent: a failure on one
+        table is logged and the rest still run. The expiring rows are first
+        aggregated into metrics_rollups (rollup_expired_metrics), so the
+        count/speed/turn-movement history outlives the raw window; without
+        that call the 7-day delete would also erase every planning series.
         """
         cutoff_time = time.time() - (retention_days * 24 * 3600)
+        rollup_rows = self.rollup_expired_metrics(
+            retention_days=retention_days,
+            bucket_seconds=bucket_seconds or self.rollup_bucket_seconds,
+        )
         prune_targets = [
             ("vehicle_tracks", "timestamp"),
             ("location_metrics", "timestamp"),
             ("track_summaries", "last_seen"),
+            ("movements", "timestamp"),
             ("safety_events", "timestamp"),
             ("feed_health", "timestamp"),
             ("weather_observations", "timestamp"),
+            ("feed_metrics", "timestamp"),
         ]
         total_deleted = 0
         for table, column in prune_targets:
@@ -1123,6 +1295,11 @@ class DatabaseManager:
                     )
             except Exception as e:
                 logger.error(f"Error pruning {table}: {e}")
+        if rollup_rows:
+            logger.info(
+                f"Prune cycle preserved {rollup_rows} 15-min bucket rows in "
+                "metrics_rollups before deleting expired raw rows."
+            )
         return total_deleted
 
     # --- Incident Management ---
@@ -1845,6 +2022,56 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error upserting identified vehicle {vehicle_data.get('license_plate')}: {e}")
             return False
+
+    def save_movements_batch(self, rows: List[Dict]) -> int:
+        """Insert completed turning-movement rows (CoreModule expiry hook).
+
+        Append-only: one row per classified track expiry (a track is
+        classified once, then its path is stripped). Timestamp defaults
+        to the track's last_seen so the movement's position on the clock
+        matches the track_summaries row for the same vehicle.
+        """
+        if not rows:
+            return 0
+        sql = """INSERT INTO movements (
+            timestamp, feed_id, track_id, global_vehicle_id, class_id,
+            class_name, movement, turn_deg, from_lane, to_lane,
+            chord_px, path_px, samples, directness, duration_s
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+        batch_params = []
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("feed_id") or not r.get("track_id"):
+                continue
+            if r.get("movement") not in ("through", "left", "right", "u_turn"):
+                continue
+            batch_params.append((
+                r.get("timestamp", r.get("last_seen", time.time())),
+                r.get("feed_id"),
+                str(r.get("track_id")),
+                str(r.get("global_vehicle_id") or "") or None,
+                r.get("class_id"),
+                r.get("class_name"),
+                r.get("movement"),
+                r.get("turn_deg"),
+                r.get("from_lane"),
+                r.get("to_lane"),
+                r.get("chord_px"),
+                r.get("path_px"),
+                r.get("samples"),
+                r.get("directness"),
+                r.get("duration_s"),
+            ))
+        if not batch_params:
+            return 0
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    conn.executemany(sql, batch_params)
+                    conn.commit()
+            return len(batch_params)
+        except Exception as e:
+            logger.error(f"Failed to save movements batch: {e}")
+            raise DatabaseError(f"save_movements_batch failed: {e}")
 
     @db_write_retry_decorator
     def save_reid_identity(self, global_id: str, embeddings: Any, metadata: Dict, last_seen: float) -> bool:
@@ -2809,6 +3036,319 @@ class DatabaseManager:
             result.append({"global_vehicle_id": global_id, "legs": legs})
         result.sort(key=lambda j: j["legs"][0]["first_seen"], reverse=True)
         return result
+
+    def get_movement_summary(self, feed_id: Optional[str] = None,
+                             hours: int = 24) -> Dict[str, Any]:
+        """Turning-movement aggregate over the retained window (default 24h,
+        matching movements' 7-day prune). Feeds the /analyze/movements
+        read path and the planning datamart tier.
+
+        Returns:
+            total                    movements classified in the window
+            by_movement              {through|left|right|u_turn: n}
+            by_lane_transition       {"<from>-><to>": n} over known lanes
+            by_class                 {class_name: n}
+            first_seen / last_seen   window bounds actually covered
+            provenance               how these were derived (pixel-space
+                                     trajectory classification, lane bands)
+        """
+        cutoff = time.time() - (max(1, int(hours)) * 3600)
+        where = ["timestamp >= ?"]
+        params: List[Any] = [cutoff]
+        if feed_id:
+            where.append("feed_id = ?")
+            params.append(str(feed_id))
+        wsql = " WHERE " + " AND ".join(where)
+
+        def _counts(rows) -> Dict[str, int]:
+            out: Dict[str, int] = {}
+            for r in rows:
+                k = r[0] if r[0] is not None else "unknown"
+                out[str(k)] = out.get(str(k), 0) + (r[1] or 0)
+            return out
+
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        f"SELECT COUNT(*) FROM movements{wsql}", tuple(params))
+                    total = cursor.fetchone()[0] or 0
+                    cursor.execute(
+                        f"SELECT movement, COUNT(*) FROM movements{wsql} "
+                        "GROUP BY movement", tuple(params))
+                    by_movement = _counts(cursor.fetchall())
+                    cursor.execute(
+                        f"SELECT from_lane || '->' || to_lane, COUNT(*) "
+                        f"FROM movements{wsql} "
+                        "AND from_lane IS NOT NULL AND to_lane IS NOT NULL "
+                        "GROUP BY from_lane, to_lane",
+                        tuple(params),
+                    )
+                    by_lane = _counts(cursor.fetchall())
+                    cursor.execute(
+                        f"SELECT class_name, COUNT(*) FROM movements{wsql} "
+                        "GROUP BY class_name", tuple(params))
+                    by_class = _counts(cursor.fetchall())
+                    cursor.execute(
+                        f"SELECT MIN(timestamp), MAX(timestamp) "
+                        f"FROM movements{wsql}", tuple(params))
+                    row = cursor.fetchone()
+        except Exception as e:
+            logger.error(f"SQLite movement summary query failed: {e}")
+            return {
+                "total": 0, "by_movement": {}, "by_lane_transition": {},
+                "by_class": {}, "first_seen": None, "last_seen": None,
+                "provenance": {
+                    "method": "unavailable",
+                    "classifier": "app/services/movements.py (trajectory classify at track expiry)",
+                    "geometry": "pixel-space centroid path; lane bands positional, no CV lane model",
+                    "confidence": "direction-only metric: defensible on uncalibrated feeds "
+                                  "unlike speeds, but band-derived lanes carry the usual "
+                                  "positional-band caveat",
+                },
+            }
+        return {
+            "total": total,
+            "by_movement": by_movement,
+            "by_lane_transition": by_lane,
+            "by_class": by_class,
+            "first_seen": row[0] if row else None,
+            "last_seen": row[1] if row else None,
+            "hours": int(hours),
+            "feed_id": str(feed_id) if feed_id else None,
+            "provenance": {
+                "method": "trajectory_classification",
+                "classifier": "app/services/movements.py (turn angle between first/last heading)",
+                "geometry": "pixel-space centroid path; lane bands positional, no CV lane model",
+                "confidence": "direction-only metric: defensible on uncalibrated feeds "
+                              "unlike speeds, but band-derived lanes carry the usual "
+                              "positional-band caveat",
+            },
+        }
+
+    def get_count_matrix(self, feed_id: Optional[str] = None, hours: int = 24,
+                         bucket_minutes: int = 15,
+                         retention_days: int = 7) -> Dict[str, Any]:
+        """TMAS-style planning count matrix over the retained history.
+
+        Merges the two tiers: raw feed_metrics for the recent window and
+        metrics_rollups for everything past the raw retention, so a
+        30-day query returns 30 days (the raw-only path dies at 7). The
+        tiers never overlap by construction (rollups only hold rows the
+        prune already deleted), and merge_planning_series enforces the
+        split on read too. Degrades to an empty matrix on error, never
+        raises -- a planning read must not 500 a dashboard.
+        """
+        from app.utils.rollups import merge_planning_series, bucket_start
+        bucket_seconds = max(60, int(bucket_minutes) * 60)
+        now = time.time()
+        start = now - (max(1, int(hours)) * 3600)
+        raw_cutoff = now - (max(1, int(retention_days)) * 24 * 3600)
+
+        where_raw = ["timestamp >= ?"]
+        params: List[Any] = [max(start, raw_cutoff)]
+        where_roll = ["bucket_ts >= ?", "bucket_ts < ?"]
+        roll_params: List[Any] = [bucket_start(start, bucket_seconds), raw_cutoff]
+        if feed_id:
+            where_raw.append("feed_id = ?")
+            params.append(str(feed_id))
+            where_roll.append("feed_id = ?")
+            roll_params.append(str(feed_id))
+
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "SELECT * FROM feed_metrics WHERE "
+                        + " AND ".join(where_raw)
+                        + " ORDER BY timestamp ASC", tuple(params))
+                    raw_rows = [dict(r) for r in cursor.fetchall()]
+                    cursor.execute(
+                        "SELECT * FROM metrics_rollups WHERE "
+                        + " AND ".join(where_roll)
+                        + " ORDER BY bucket_ts ASC", tuple(roll_params))
+                    rollup_rows = []
+                    for r in cursor.fetchall():
+                        d = dict(r)
+                        for k in ("per_lane", "per_class", "movements", "safety"):
+                            if isinstance(d.get(k), str) and d[k]:
+                                try:
+                                    d[k] = json.loads(d[k])
+                                except ValueError:
+                                    d[k] = None
+                        rollup_rows.append(d)
+        except Exception as e:
+            logger.error(f"SQLite count matrix query failed: {e}")
+            return {
+                "hours": int(hours), "bucket_minutes": int(bucket_minutes),
+                "feed_id": str(feed_id) if feed_id else None,
+                "buckets": [], "movement_totals": {},
+                "provenance": {
+                    "method": "metrics_rollups + feed_metrics merge",
+                    "confidence": "unknown (query failed)",
+                },
+            }
+
+        series = merge_planning_series(raw_rows, rollup_rows, bucket_seconds)
+        movement_totals: Dict[str, int] = {}
+        for row in series:
+            for mv_k, mv_v in (row.get("movements") or {}).items():
+                movement_totals[mv_k] = movement_totals.get(mv_k, 0) + int(mv_v or 0)
+        return {
+            "hours": int(hours),
+            "bucket_minutes": int(bucket_minutes),
+            "feed_id": str(feed_id) if feed_id else None,
+            "buckets": series,
+            "movement_totals": movement_totals,
+            "provenance": {
+                "method": "metrics_rollups + feed_metrics merge",
+                "geometry": "pixel-space metrics; per-lane from positional bands",
+                "confidence": "means over instantaneous per-frame metrics "
+                              "(not passage counts); movement counts are exact "
+                              "classified-track totals",
+            },
+        }
+
+    def get_vru_conflict_summary(self, feed_id: Optional[str] = None,
+                                 hours: int = 24) -> Dict[str, Any]:
+        """VRU near-miss conflict summary (Vision-Zero tier read path).
+
+        Aggregates the raw safety_events stream (subtype=vru_near_miss,
+        written by AnalyticsService with per-pair cooldown): totals,
+        per-feed, per-VRU-class, the TTC severity split, and the
+        worst-conflict vehicles. Conflict rate is exposure-normalized
+        against mean VRU counts from feed_metrics.extra's "vru" block in
+        the same window (raw rows only -- recent window; the rollup tier
+        does not carry VRU counts yet, noted in provenance). Degrades to
+        the empty shape on error, never raises.
+        """
+        from app.utils.safety_rates import (
+            conflict_rate_row, exposure_from_metrics,
+        )
+        now_start = time.time() - (max(1, int(hours)) * 3600)
+        cutoff = now_start
+        where = ["subtype = ?", "timestamp >= ?"]
+        params: List[Any] = ["vru_near_miss", cutoff]
+        if feed_id:
+            where.append("feed_id = ?")
+            params.append(str(feed_id))
+        wsql = " WHERE " + " AND ".join(where)
+
+        def _counts(rows) -> Dict[str, int]:
+            out: Dict[str, int] = {}
+            for r in rows:
+                k = r[0] if r[0] is not None else "unknown"
+                out[str(k)] = out.get(str(k), 0) + (r[1] or 0)
+            return out
+
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        f"SELECT COUNT(*) FROM safety_events{wsql}", tuple(params))
+                    total = cursor.fetchone()[0] or 0
+                    cursor.execute(
+                        f"SELECT feed_id, COUNT(*) FROM safety_events{wsql} "
+                        "GROUP BY feed_id", tuple(params))
+                    by_feed = _counts(cursor.fetchall())
+                    cursor.execute(
+                        f"SELECT severity, COUNT(*) FROM safety_events{wsql} "
+                        "GROUP BY severity", tuple(params))
+                    by_severity = _counts(cursor.fetchall())
+                    cursor.execute(
+                        f"SELECT vehicle_id, COUNT(*) FROM safety_events{wsql} "
+                        "GROUP BY vehicle_id ORDER BY COUNT(*) DESC LIMIT 10",
+                        tuple(params))
+                    top = [{"vehicle_id": r[0], "conflicts": r[1] or 0}
+                           for r in cursor.fetchall()]
+                    cursor.execute(
+                        f"SELECT meta FROM safety_events{wsql}", tuple(params))
+                    metas = []
+                    for r in cursor.fetchall():
+                        m = r[0]
+                        if isinstance(m, str) and m:
+                            try:
+                                metas.append(json.loads(m))
+                            except ValueError:
+                                continue
+            by_class: Dict[str, int] = {}
+            for m in metas:
+                k = m.get("vru_class") or "unknown"
+                by_class[k] = by_class.get(k, 0) + 1
+            ttc_samples = [float(m["ttc_sec"]) for m in metas
+                           if isinstance(m.get("ttc_sec"), (int, float))
+                           and not isinstance(m.get("ttc_sec"), bool)
+                           and m["ttc_sec"] == m["ttc_sec"]]
+            mean_ttc = round(sum(ttc_samples) / len(ttc_samples), 2) if ttc_samples else None
+        except Exception as e:
+            logger.error(f"SQLite VRU conflict summary failed: {e}")
+            return {
+                "hours": int(hours), "feed_id": str(feed_id) if feed_id else None,
+                "total": 0, "by_feed": {}, "by_vru_class": {},
+                "by_severity": {}, "top_conflicts": [],
+                "mean_ttc_sec": None,
+                "conflict_rate": {"conflicts": 0, "exposure_mean_vru": None,
+                                  "exposure_samples": 0,
+                                  "conflicts_per_1000_exposure": None},
+                "provenance": {"method": "unavailable",
+                               "confidence": f"query failed: {e}"},
+            }
+
+        # Exposure: mean VRU counts from the recent raw feed_metrics window.
+        exposure_rows = []
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    # Exposure is per-FEED (same entity as the conflict
+                    # counts above): a per-feed conflict rate must divide by
+                    # that feed's VRU counts, not the whole network's.
+                    exp_where = ["timestamp >= ?"]
+                    exp_params: List[Any] = [now_start]
+                    if feed_id:
+                        exp_where.append("feed_id = ?")
+                        exp_params.append(str(feed_id))
+                    cursor.execute(
+                        "SELECT extra FROM feed_metrics WHERE "
+                        + " AND ".join(exp_where), tuple(exp_params))
+                    for r in cursor.fetchall():
+                        x = r[0]
+                        if isinstance(x, str) and x:
+                            try:
+                                d = json.loads(x)
+                                if isinstance(d, dict):
+                                    exposure_rows.append(d)
+                            except ValueError:
+                                continue
+        except Exception as e:
+            logger.warning(f"VRU exposure fetch failed: {e}")
+        rate = conflict_rate_row(total, exposure_rows)
+        if exposure_from_metrics(exposure_rows) is None:
+            rate["exposure_note"] = ("no VRU counts in the retained window; "
+                                     "rate unavailable until feeds report with "
+                                     "VRU detections")
+        return {
+            "hours": int(hours),
+            "feed_id": str(feed_id) if feed_id else None,
+            "total": total,
+            "by_feed": by_feed,
+            "by_vru_class": by_class,
+            "by_severity": by_severity,
+            "top_conflicts": top,
+            "mean_ttc_sec": mean_ttc,
+            "conflict_rate": rate,
+            "provenance": {
+                "method": "safety_events(subtype=vru_near_miss) + feed_metrics.extra.vru exposure",
+                "geometry": "pixel-space kinematics; TTC in px/s units until "
+                            "homography calibration (ground TTC on calibrated feeds)",
+                "confidence": "medium -- pair TTC/dist are pixel-space; exposure "
+                              "denominator covers the recent raw window only "
+                              "(rollups do not carry VRU counts yet)",
+            },
+        }
 
     def get_travel_times(self, hours: int = 24) -> List[Dict]:
         """Aggregated feed-to-feed travel times from reconstructed journeys.
