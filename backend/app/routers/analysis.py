@@ -638,6 +638,32 @@ async def get_vru_conflicts(
 
 
 @router.get(
+    "/safety/vru-network",
+    summary="VRU conflicts keyed to road corridors (network scale)",
+    description=(
+        "Per-feed VRU near-miss conflicts re-keyed onto the road registry "
+        "('<road_id>@<bucket>m', 'feed:<id>' when unplaced) via the same "
+        "placement path as the OD matrix, ranked worst-corridor-first. "
+        "Corridor exposure is the network-level stand-in (per-feed exposure "
+        "is not published separately)."
+    ),
+)
+async def get_vru_conflict_network(
+    hours: int = Query(24, ge=1, le=720),
+    bucket_m: float = Query(100.0, gt=0, le=5000),
+    aas: AdvancedAnalyticsService = Depends(get_advanced_analytics_service),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return aas.get_vru_conflict_network(db, hours, bucket_m)
+    except Exception as e:
+        logger.warning(f"VRU network conflicts failed: {e}")
+        return {"hours": int(hours), "bucket_m": float(bucket_m),
+                "corridors": {}, "labels": {}, "total_conflicts": 0,
+                "provenance": {"method": "registry re-key", "confidence": f"unavailable: {e}"}}
+
+
+@router.get(
     "/travel-times",
     summary="Get Average Travel Times",
     description=(

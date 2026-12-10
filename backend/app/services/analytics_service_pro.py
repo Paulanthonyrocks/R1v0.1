@@ -43,6 +43,74 @@ class AdvancedAnalyticsService:
                 out[fid] = None
         return out
 
+    def get_vru_conflict_network(self, db, hours: int = 24,
+                                 bucket_m: float = 100.0) -> Dict[str, Any]:
+        """VRU conflicts keyed to the road registry (network-scale §5.4).
+
+        Calls the per-feed conflict summary (db.get_vru_conflict_summary),
+        then re-keys each feed's counts onto its corridor position via the
+        same placement path the OD matrix uses ("<road_id>@<bucket>m",
+        "feed:<id>" when unplaced), so a planner reads conflicts per
+        corridor instead of per camera. Exposure and rate recompute from
+        the re-keyed buckets (conflicts summed per key, exposure averaged
+        per key from the same feed's counts). Cheap: one DB summary + one
+        snap per feed, no per-track work.
+        """
+        from app.utils.road_od import road_key, _label
+        from app.utils.safety_rates import conflicts_per_exposure
+        try:
+            summary = db.get_vru_conflict_summary(None, hours)
+        except Exception as e:
+            logger.error(f"VRU network summary failed: {e}")
+            return {"error": str(e)}
+        by_feed = summary.get("by_feed") or {}
+        snaps = self._feed_geo_snaps()
+        corridor: Dict[str, Dict[str, Any]] = {}
+        labels: Dict[str, Dict[str, Any]] = {}
+        for fid, n in by_feed.items():
+            key = road_key(snaps.get(fid), bucket_m) or f"feed:{fid}"
+            entry = corridor.setdefault(key, {
+                "conflicts": 0, "feeds": [], "exposure_mean_vru": None,
+                "_exposure_samples": 0,
+            })
+            entry["conflicts"] += int(n or 0)
+            entry["feeds"].append(fid)
+            if key not in labels:
+                labels[key] = _label(key, snaps.get(fid), fid, bucket_m)
+        # Per-feed exposure from the summary's rate block, re-bucketed.
+        per_feed_exposure = summary.get("conflict_rate", {}).get(
+            "exposure_mean_vru")
+        if per_feed_exposure is not None and by_feed:
+            for fid in by_feed:
+                key = road_key(snaps.get(fid), bucket_m) or f"feed:{fid}"
+                entry = corridor.setdefault(key, {
+                    "conflicts": 0, "feeds": [], "exposure_mean_vru": None,
+                    "_exposure_samples": 0,
+                })
+                if entry["exposure_mean_vru"] is None:
+                    entry["exposure_mean_vru"] = per_feed_exposure
+                    entry["_exposure_samples"] = 1
+        for key, entry in corridor.items():
+            entry["conflicts_per_1000_exposure"] = conflicts_per_exposure(
+                entry["conflicts"], entry["exposure_mean_vru"])
+            entry.pop("_exposure_samples", None)
+        ranked = sorted(corridor.items(), key=lambda kv: -kv[1]["conflicts"])
+        return {
+            "hours": int(hours),
+            "bucket_m": float(bucket_m),
+            "corridors": {k: v for k, v in ranked},
+            "labels": labels,
+            "total_conflicts": summary.get("total", 0),
+            "provenance": {
+                "method": "per-feed VRU conflicts re-keyed to the road registry",
+                "exposure": "per-feed network exposure from the summary rate block; "
+                            "corridor-level exposure is the network-level stand-in "
+                            "(per-feed exposure is not published separately)",
+                "confidence": "medium -- same pixel-space provenance as the "
+                              "per-feed summary",
+            },
+        }
+
     async def get_road_od_matrix(
         self, start_time: float, end_time: float, bucket_m: float = 100.0
     ) -> Dict[str, Any]:

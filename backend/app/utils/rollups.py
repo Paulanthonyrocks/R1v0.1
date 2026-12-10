@@ -59,7 +59,9 @@ def build_metrics_rollup_rows(
     `extra` breakdowns). Output: one dict per (bucket, feed):
         bucket_ts, feed_id, samples, vehicles_avg, speed_avg,
         congestion_avg, per_lane (vehicles_per_lane means),
-        per_class (vehicle_type_counts means), movements
+        per_class (vehicle_type_counts means), vru (VRU count means --
+        the exposure denominator for conflict rates, so it must survive
+        the raw window the same way movements counts do)
     Missing columns degrade to None averages, never KeyError.
     """
     buckets: Dict[Tuple[int, str], Dict[str, Any]] = {}
@@ -74,7 +76,7 @@ def build_metrics_rollup_rows(
         acc = buckets.setdefault((b, feed), {
             "bucket_ts": b, "feed_id": feed, "samples": 0,
             "_v": [], "_s": [], "_c": [],
-            "_lanes": [], "_classes": [],
+            "_lanes": [], "_classes": [], "_vru": [],
         })
         acc["samples"] += 1
         acc["_v"].append(r.get("vehicles_count"))
@@ -88,6 +90,14 @@ def build_metrics_rollup_rows(
             per_class = extra.get("vehicle_type_counts")
             if isinstance(per_class, dict):
                 acc["_classes"].append(per_class)
+            vru = extra.get("vru")
+            if isinstance(vru, dict) and isinstance(vru.get("counts"), dict):
+                acc["_vru"].append({
+                    str(k): float(v)
+                    for k, v in vru["counts"].items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    and v == v
+                })
     out: List[Dict[str, Any]] = []
     for acc in buckets.values():
         out.append({
@@ -99,6 +109,7 @@ def build_metrics_rollup_rows(
             "congestion_avg": _mean(acc["_c"]),
             "per_lane": _mean_of_dicts(acc["_lanes"]),
             "per_class": _mean_of_dicts(acc["_classes"]),
+            "vru": _mean_of_dicts(acc["_vru"]),
             "movements": {},
         })
     out.sort(key=lambda d: (d["bucket_ts"], d["feed_id"]))
@@ -151,6 +162,32 @@ def build_safety_rollup(
     return out
 
 
+def exposure_from_series(series: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Mean VRU exposure over a merged planning series (the rollup-tier
+    counterpart of safety_rates.exposure_from_metrics for raw rows).
+
+    Rollup rows carry `vru` as per-class count means over the bucket;
+    the exposure number is the mean TOTAL VRUs per bucket (mean of
+    per-bucket totals). Returns the same shape conventions as
+    safety_rates so callers can mix both sources.
+    """
+    totals: List[float] = []
+    for row in series or []:
+        if not isinstance(row, dict):
+            continue
+        vru = row.get("vru")
+        if not isinstance(vru, dict) or not vru:
+            continue
+        total = 0.0
+        for v in vru.values():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                    and v == v and math.isfinite(float(v)):
+                total += float(v)
+        totals.append(total)
+    return {"exposure_mean_vru": _mean(totals),
+            "exposure_buckets": len(totals)}
+
+
 def merge_planning_series(
     raw_rows: Sequence[Dict[str, Any]],
     rollup_rows: Sequence[Dict[str, Any]],
@@ -176,7 +213,7 @@ def merge_planning_series(
             "bucket_ts": bucket, "feed_id": feed, "samples": 0,
             "vehicles_avg": None, "speed_avg": None,
             "congestion_avg": None, "per_lane": {}, "per_class": {},
-            "movements": {},
+            "vru": {}, "movements": {},
         })
 
     for r in rollup_rows or []:
@@ -196,6 +233,9 @@ def merge_planning_series(
             entry["per_lane"].update(r["per_lane"])
         if isinstance(r.get("per_class"), dict):
             entry["per_class"].update(r["per_class"])
+        if isinstance(r.get("vru"), dict):
+            # Rollup-tier exposure: per-class VRU count means for the bucket.
+            entry["vru"].update(r["vru"])
         if isinstance(r.get("movements"), dict):
             for mv_k, mv_v in r["movements"].items():
                 entry["movements"][mv_k] = entry["movements"].get(mv_k, 0) + int(mv_v or 0)
@@ -213,6 +253,8 @@ def merge_planning_series(
             entry["per_lane"].update(rb["per_lane"])
         if rb.get("per_class"):
             entry["per_class"].update(rb["per_class"])
+        if rb.get("vru"):
+            entry["vru"].update(rb["vru"])
 
     series = sorted(merged.values(), key=lambda d: (d["bucket_ts"], d["feed_id"]))
     return series

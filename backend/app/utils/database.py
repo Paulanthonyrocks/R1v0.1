@@ -1103,6 +1103,7 @@ class DatabaseManager:
                 congestion_avg REAL,
                 per_lane TEXT,
                 per_class TEXT,
+                vru TEXT,
                 movements TEXT,
                 safety TEXT,
                 PRIMARY KEY (bucket_ts, feed_id))""")
@@ -1218,8 +1219,8 @@ class DatabaseManager:
 
         sql = """INSERT OR REPLACE INTO metrics_rollups (
             bucket_ts, feed_id, samples, vehicles_avg, speed_avg,
-            congestion_avg, per_lane, per_class, movements, safety
-        ) VALUES (?,?,?,?,?,?,?,?,?,?)"""
+            congestion_avg, per_lane, per_class, vru, movements, safety
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)"""
         params = []
         for r in merged.values():
             params.append((
@@ -1227,6 +1228,7 @@ class DatabaseManager:
                 r.get("vehicles_avg"), r.get("speed_avg"), r.get("congestion_avg"),
                 json.dumps(r.get("per_lane") or {}),
                 json.dumps(r.get("per_class") or {}),
+                json.dumps(r.get("vru") or {}),
                 json.dumps(r.get("movements") or {}),
                 json.dumps(r.get("safety") or {}),
             ))
@@ -3225,9 +3227,12 @@ class DatabaseManager:
         the empty shape on error, never raises.
         """
         from app.utils.safety_rates import (
-            conflict_rate_row, exposure_from_metrics,
+            conflict_rate_row, exposure_from_metrics, conflicts_per_exposure,
         )
-        now_start = time.time() - (max(1, int(hours)) * 3600)
+        from app.utils.rollups import exposure_from_series, bucket_start
+        now = time.time()
+        now_start = now - (max(1, int(hours)) * 3600)
+        raw_cutoff = now - (7 * 24 * 3600)   # matches the raw retention window
         cutoff = now_start
         where = ["subtype = ?", "timestamp >= ?"]
         params: List[Any] = ["vru_near_miss", cutoff]
@@ -3330,6 +3335,58 @@ class DatabaseManager:
             rate["exposure_note"] = ("no VRU counts in the retained window; "
                                      "rate unavailable until feeds report with "
                                      "VRU detections")
+        # Rollup tier (older than the raw window): conflicts and exposure both
+        # survive the prune as bucket aggregates. Counts merge into total/by_feed
+        # only (no per-class / per-TTC detail survives the rollup); exposure
+        # contributes its per-bucket VRU means to the combined denominator.
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    roll_where = ["bucket_ts >= ?", "bucket_ts < ?"]
+                    roll_params: List[Any] = [bucket_start(
+                        now_start, 900), raw_cutoff]
+                    if feed_id:
+                        roll_where.append("feed_id = ?")
+                        roll_params.append(str(feed_id))
+                    cursor.execute(
+                        "SELECT feed_id, bucket_ts, safety, vru FROM metrics_rollups WHERE "
+                        + " AND ".join(roll_where), tuple(roll_params))
+                    roll_rows = cursor.fetchall()
+            rollup_conflicts = 0
+            rollup_series = []
+            for r in roll_rows:
+                try:
+                    safety = json.loads(r[2]) if isinstance(r[2], str) and r[2] else {}
+                    vru = json.loads(r[3]) if isinstance(r[3], str) and r[3] else {}
+                except ValueError:
+                    continue
+                nm = int((safety or {}).get("vru_near_miss", 0) or 0)
+                if nm:
+                    rollup_conflicts += nm
+                    by_feed[r[0]] = by_feed.get(r[0], 0) + nm
+                    total += nm
+                if vru:
+                    rollup_series.append({"bucket_ts": r[1], "feed_id": r[0], "vru": vru})
+            if rollup_conflicts or rollup_series:
+                roll_rate = exposure_from_series(rollup_series)
+                raw_exp = rate.get("exposure_mean_vru")
+                expes = [e for e in (raw_exp, roll_rate.get("exposure_mean_vru"))
+                         if e is not None]
+                rate["exposure_mean_vru"] = (
+                    round(sum(expes) / len(expes), 2) if expes else None)
+                rate["exposure_samples"] += roll_rate.get("exposure_buckets", 0)
+                rate["rollup_conflicts"] = rollup_conflicts
+                rate["rollup_exposure_buckets"] = roll_rate.get("exposure_buckets", 0)
+                rate["conflicts_per_1000_exposure"] = conflicts_per_exposure(
+                    rate["conflicts"] + rollup_conflicts,
+                    rate["exposure_mean_vru"], rate.get("per", 1000))
+                rate["exposure_note"] = (
+                    "exposure merges mean raw-window VRU counts with rollup-tier "
+                    "per-bucket means (mean-of-means); conflicts older than the raw "
+                    "window are rollup totals with no per-class detail")
+        except Exception as e_roll:
+            logger.warning(f"VRU rollup-tier merge failed: {e_roll}")
         return {
             "hours": int(hours),
             "feed_id": str(feed_id) if feed_id else None,
@@ -3344,9 +3401,11 @@ class DatabaseManager:
                 "method": "safety_events(subtype=vru_near_miss) + feed_metrics.extra.vru exposure",
                 "geometry": "pixel-space kinematics; TTC in px/s units until "
                             "homography calibration (ground TTC on calibrated feeds)",
-                "confidence": "medium -- pair TTC/dist are pixel-space; exposure "
-                              "denominator covers the recent raw window only "
-                              "(rollups do not carry VRU counts yet)",
+                "confidence": "medium -- pair TTC/dist are pixel-space; conflicts are "
+                              "raw pair events inside the retention window and "
+                              "rollup bucket totals past it; exposure merges "
+                              "raw-window means with rollup-tier per-bucket "
+                              "means (mean-of-means)",
             },
         }
 

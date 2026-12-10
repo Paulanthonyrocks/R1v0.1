@@ -138,6 +138,19 @@ re-verified against the current tree before crossing off.
   end-to-end on real SQLite with the real AnalyticsService (a probe caught the
   block's placement inside the `if vehicles and self._safety_monitor` gate —
   it is anomaly-driven and was moved to function level).
+- [x] **VRU tier at network scale SHIPPED (Dec-09)**: VRU count means now ride
+  the rollup tier (metrics_rollups.vru, extracted in rollups.py, written at
+  prune time), so the exposure denominator survives the raw window;
+  get_vru_conflict_summary merges rollup-tier conflicts (safety JSON) +
+  exposure mean-of-means with the raw pair rows. New
+  `GET /api/v1/analytics/safety/vru-network` re-keys per-feed conflicts to the
+  road registry via the same placement path as the OD matrix
+  ("<road_id>@<bucket>m", "feed:<id>" unplaced), ranked worst-corridor-first,
+  with per-corridor rate recomputed from network exposure. 18 rollup unit
+  tests green (5 new for vru exposure + merge); DB + network tiers proven
+  end-to-end on real SQLite (rollup means persist, both tiers merge, corridor
+  grouping places Feed_1+Feed_2 at main-st@300m and keeps Feed_3 as
+  feed:Feed_3).
 
 ## Open — in ROI order
 
@@ -183,10 +196,6 @@ re-verified against the current tree before crossing off.
    Still open: per-class/lane matrices as first-class CSV columns (they ride the JSON
    `buckets[].per_lane/per_class` today) and corridor GeoJSON export (needs the road
    registry join).
-9. Network-level VRU reporting beyond a single feed (cross-feed conflict
-   hotspots / equity overlays on the road registry) and VRU counts in the
-   rollup tier (the exposure denominator is raw-window-only today).
 
 ## Standing deploy recipe (Kaggle)
-
 git pull + RESTART backend (pull alone does not deploy). Hosting rebuild for frontend changes.
