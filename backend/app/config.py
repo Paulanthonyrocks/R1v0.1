@@ -164,6 +164,7 @@ class AppConfig(BaseSettings):
     collision_detection: Dict[str, Any] = {}
     headway: Dict[str, Any] = {}
     turning_movements: Dict[str, Any] = {}
+    negative_mining: Dict[str, Any] = {}
     temporal_fusion: Dict[str, Any] = {}
     multi_scale: Dict[str, Any] = {}
     camera_motion: Dict[str, Any] = {}

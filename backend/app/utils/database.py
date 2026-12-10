@@ -1111,6 +1111,28 @@ class DatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_mr_ts ON metrics_rollups(bucket_ts DESC);"
         )
 
+        # negative_samples: the hard-negative mining manifest (model
+        # improvement loop). One row per captured frame: WHERE it is,
+        # how unsure the detector was, and the band detections that
+        # triggered capture. The image itself is written by the inference
+        # worker under negative_mining.output_dir (gitignored data/);
+        # this table is the labeling queue's index. Raw pixels, unprivacy-
+        # masked by design -- internal training corpus, operator opt-in.
+        cursor.execute("""CREATE TABLE IF NOT EXISTS negative_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                feed_id TEXT,
+                frame_index INTEGER,
+                image_path TEXT,
+                n_band_detections INTEGER DEFAULT 0,
+                n_detections INTEGER DEFAULT 0,
+                band_conf_min REAL,
+                band_conf_max REAL,
+                meta TEXT)""")
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ns_feed_ts ON negative_samples(feed_id, timestamp DESC);"
+        )
+
         # weather_observations: one row per fresh WeatherService fetch per
         # location (cache misses only, TTL-bounded). Enables weather-vs-
         # congestion correlation; weather was previously never stored.
@@ -1271,6 +1293,7 @@ class DatabaseManager:
             ("vehicle_tracks", "timestamp"),
             ("location_metrics", "timestamp"),
             ("track_summaries", "last_seen"),
+            ("negative_samples", "timestamp"),
             ("movements", "timestamp"),
             ("safety_events", "timestamp"),
             ("feed_health", "timestamp"),
@@ -2024,6 +2047,95 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error upserting identified vehicle {vehicle_data.get('license_plate')}: {e}")
             return False
+
+    def insert_negative_samples_batch(self, rows: List[Dict]) -> int:
+        """Append hard-negative sample manifest rows (model improvement
+        loop). Append-only: each row is one captured frame's index entry
+        (image written to disk by the worker). Malformed rows (no
+        feed_id/frame_index) are skipped, never raising."""
+        if not rows:
+            return 0
+        sql = """INSERT INTO negative_samples (
+            timestamp, feed_id, frame_index, image_path, n_band_detections,
+            n_detections, band_conf_min, band_conf_max, meta
+        ) VALUES (?,?,?,?,?,?,?,?,?)"""
+        batch_params = []
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("feed_id") or r.get("frame_index") is None:
+                continue
+            try:
+                frame_index = int(r.get("frame_index"))
+            except (TypeError, ValueError):
+                continue
+            meta = r.get("meta")
+            try:
+                n_band = int(r.get("n_band_detections") or 0)
+                n_total = int(r.get("n_detections") or 0)
+            except (TypeError, ValueError):
+                n_band = n_total = 0
+            batch_params.append((
+                r.get("timestamp", time.time()),
+                str(r.get("feed_id")),
+                frame_index,
+                r.get("image_path"),
+                n_band,
+                n_total,
+                r.get("band_conf_min"),
+                r.get("band_conf_max"),
+                json.dumps(meta) if isinstance(meta, dict) else (meta if isinstance(meta, str) else None),
+            ))
+        if not batch_params:
+            return 0
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    conn.executemany(sql, batch_params)
+                    conn.commit()
+            return len(batch_params)
+        except Exception as e:
+            logger.error(f"Failed to insert negative samples batch: {e}")
+            raise DatabaseError(f"insert_negative_samples_batch failed: {e}")
+
+    def get_negative_samples(self, feed_id: Optional[str] = None, hours: int = 24,
+                             limit: int = 200) -> List[Dict]:
+        """Recent hard-negative samples (the labeling queue), newest first.
+        Degrades to [] on error, never raises -- the labeling UI reads this."""
+        cutoff = time.time() - (max(1, int(hours)) * 3600)
+        where = ["timestamp >= ?"]
+        params: List[Any] = [cutoff]
+        if feed_id:
+            where.append("feed_id = ?")
+            params.append(str(feed_id))
+        try:
+            with self.lock:
+                with self._get_sqlite_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "SELECT timestamp, feed_id, frame_index, image_path, "
+                        "n_band_detections, n_detections, band_conf_min, band_conf_max, meta "
+                        "FROM negative_samples WHERE " + " AND ".join(where) +
+                        " ORDER BY timestamp DESC LIMIT ?",
+                        tuple(params) + (int(limit),),
+                    )
+                    rows = cursor.fetchall()
+        except Exception as e:
+            logger.error(f"SQLite negative samples query failed: {e}")
+            return []
+        out = []
+        for r in rows:
+            meta = r[8]
+            if isinstance(meta, str) and meta:
+                try:
+                    meta = json.loads(meta)
+                except ValueError:
+                    pass
+            out.append({
+                "timestamp": r[0], "feed_id": r[1], "frame_index": r[2],
+                "image_path": r[3], "n_band_detections": r[4],
+                "n_detections": r[5], "band_conf_min": r[6],
+                "band_conf_max": r[7], "meta": meta,
+            })
+        return out
 
     def save_movements_batch(self, rows: List[Dict]) -> int:
         """Insert completed turning-movement rows (CoreModule expiry hook).

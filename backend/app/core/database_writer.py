@@ -33,8 +33,9 @@ def database_writer_process(
 ):
     """Process dedicated to writing data to the database.
     Handles vehicle_data (primary), safety_alert, identified_vehicle,
-    feed_metrics, track_summary, movement, safety_event, feed_health,
-    weather_observation, and reid_identity message types. Validates all
+    feed_metrics, track_summary, movement, negative_sample, safety_event,
+    feed_health, weather_observation, and reid_identity message types.
+    Validates all
     items, re-enqueues on transient failures, drains the queue on shutdown,
     and includes a circuit-breaker for persistent DB outages.
     """
@@ -250,6 +251,10 @@ def database_writer_process(
                     it["data"] for it in valid_items
                     if it["type"] == "movement" and isinstance(it.get("data"), dict)
                 ]
+                negative_sample_batch = [
+                    it["data"] for it in valid_items
+                    if it["type"] == "negative_sample" and isinstance(it.get("data"), dict)
+                ]
                 feed_health_batch = [
                     it["data"] for it in valid_items
                     if it["type"] == "feed_health" and isinstance(it.get("data"), dict)
@@ -267,6 +272,16 @@ def database_writer_process(
                         failed_items.extend(
                             it for it in valid_items
                             if it["type"] == "movement" and isinstance(it.get("data"), dict)
+                        )
+                if negative_sample_batch:
+                    try:
+                        rows = db_manager.insert_negative_samples_batch(negative_sample_batch)
+                        logger.debug(f"Wrote {rows} hard-negative samples to DB.")
+                    except (DatabaseError, Exception) as e:
+                        logger.error(f"Failed to write {len(negative_sample_batch)} negative samples: {e}")
+                        failed_items.extend(
+                            it for it in valid_items
+                            if it["type"] == "negative_sample" and isinstance(it.get("data"), dict)
                         )
                 if track_summary_batch:
                     try:
@@ -390,7 +405,7 @@ def database_writer_process(
                         q_depth = db_queue.qsize()
                     except (NotImplementedError, Exception):
                         q_depth = "unknown"
-                    logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, feed_metrics={len(feed_metrics_batch)}, track_summaries={len(track_summary_batch)}, movements={len(movement_batch)}, safety_events={len(safety_event_batch)}, failures={len(failed_items)}), queue_depth={q_depth}")
+                    logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, feed_metrics={len(feed_metrics_batch)}, track_summaries={len(track_summary_batch)}, movements={len(movement_batch)}, negative_samples={len(negative_sample_batch)}, safety_events={len(safety_event_batch)}, failures={len(failed_items)}), queue_depth={q_depth}")
                     last_metrics_log = now
 
             except Exception as e:
@@ -428,6 +443,8 @@ def database_writer_process(
                             db_manager.save_track_summaries_batch([item["data"]])
                         elif msg_type == "movement":
                             db_manager.save_movements_batch([item["data"]])
+                        elif msg_type == "negative_sample":
+                            db_manager.insert_negative_samples_batch([item["data"]])
                         elif msg_type == "safety_event":
                             db_manager.insert_safety_events_batch([item["data"]])
                         elif msg_type == "feed_health":

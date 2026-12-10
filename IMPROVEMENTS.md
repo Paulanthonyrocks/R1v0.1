@@ -152,6 +152,22 @@ re-verified against the current tree before crossing off.
   grouping places Feed_1+Feed_2 at main-st@300m and keeps Feed_3 as
   feed:Feed_3).
 
+- [x] **Hard-negative mining SHIPPED (Dec-09, model improvement loop)**:
+  `app/services/negative_mining.py` pure predicates (uncertain band
+  [band_low, band_high), per-feed cooldown, rolling hourly cap, bounded
+  in-place state) + `_capture_hard_negative` in the inference worker --
+  the only place the RAW pixels and the post-filter detection list coexist
+  -- writing jpgs under gitignored data/hard_negatives and enqueueing the
+  manifest through the single-writer q:db_writes path. `negative_samples`
+  table (insert batch + read batch + prune-covered, writer handles the new
+  type in the main loop AND the shutdown drain), read path
+  `GET /api/v1/analytics/training/samples` (the labeling queue). Off by
+  default: samples are raw pixels (training needs the blur-free frame), so
+  capture is an operator opt-in documented in the config + manifest meta.
+  15 unit tests green; worker decision sequence + DB tiers proven end-to-end
+  on real SQLite (cooldown/cap/window transitions, manifest round-trip with
+  meta JSON, malformed rows rejected, prune covers the table).
+
 ## Open — in ROI order
 
 1. Inference throughput: CLOSED Sep-15 (68-min run: batch_infer 13-18ms, 5.0 fps/worker,

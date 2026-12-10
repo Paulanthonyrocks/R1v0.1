@@ -664,6 +664,30 @@ async def get_vru_conflict_network(
 
 
 @router.get(
+    "/training/samples",
+    summary="Hard-negative samples (labeling queue)",
+    description=(
+        "Captured uncertain-band frames for the model improvement loop: "
+        "image paths, band confidence bounds and counts. RAW pixels by "
+        "design (a trainable corpus needs the blur-free frame) -- capture "
+        "is operator opt-in via negative_mining.enabled; handle the corpus "
+        "per the data-protection annex."
+    ),
+)
+async def get_training_samples(
+    feed_id: Optional[str] = Query(None),
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(200, ge=1, le=1000),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    try:
+        return await asyncio.to_thread(db.get_negative_samples, feed_id, hours, limit)
+    except Exception as e:
+        logger.warning(f"Training samples read failed: {e}")
+        return []
+
+
+@router.get(
     "/travel-times",
     summary="Get Average Travel Times",
     description=(

@@ -53,6 +53,17 @@ try:
 except Exception:
     hw_frame_stats = None
 
+# Hard-negative mining (model improvement loop): sample frames whose
+# detections sit in the UNCERTAIN BAND for a later labeling pass. Pure
+# predicates own the decision; this module owns the capture (jpeg + db
+# manifest) because the pixels only exist here.
+try:
+    from app.services.negative_mining import (
+        band_detections, next_sample_allowed, prune_state, sample_record,
+    )
+except Exception:
+    band_detections = next_sample_allowed = prune_state = sample_record = None
+
 logger = logging.getLogger("Inference")
 
 # Warn-once guards: the lane-detection deprecation warnings used to fire on
@@ -181,6 +192,74 @@ def _exit_worker_fatal(worker_id: int, feed_id: str, err: str) -> None:
 # passthrough frames re-serialize persisted tracks and need the same dims to
 # normalize bbox coordinates consistently.
 _FRAME_DIMS_BY_FEED: Dict[str, tuple] = {}
+
+
+def _capture_hard_negative(
+    frame,
+    formatted_dets: List,
+    feed_id: str,
+    frame_index: int,
+    config: Dict[str, Any],
+    db_queue,
+) -> bool:
+    """Capture one uncertain-band frame for the training corpus.
+
+    Decides via the pure negative_mining predicates (band + per-feed
+    cooldown + rolling hourly cap); on capture writes the jpeg under
+    negative_mining.output_dir (gitignored data/) and enqueues the db
+    manifest row through the single-writer q:db_writes path. Best-effort:
+    any failure returns False and never propagates into the track path.
+    Privacy note: samples are RAW pixels (a trainable corpus needs the
+    blur-free frame), gated behind the config flag the operator opts into
+    -- documented in the config comment and the manifest meta.
+    """
+    cfg = config.get("negative_mining", {}) or {}
+    if not cfg.get("enabled", False):
+        return False
+    # Guarded-import union narrowing (same pattern as the other analyzers):
+    # every call site below is covered by this single early return.
+    if band_detections is None or next_sample_allowed is None or sample_record is None:
+        return False
+    try:
+        band = band_detections(
+            formatted_dets,
+            float(cfg.get("band_low", 0.10)),
+            float(cfg.get("band_high", 0.30)),
+        )
+        if not band:
+            return False
+        now = time.time()
+        if not next_sample_allowed(
+            feed_id, now, _NM_STATE_BY_FEED,
+            cooldown_seconds=float(cfg.get("sample_cooldown_seconds", 5.0)),
+            max_per_hour=int(cfg.get("max_samples_per_feed_per_hour", 240)),
+        ):
+            return False
+        out_dir = Path(cfg.get("output_dir", "data/hard_negatives"))
+        if not out_dir.is_absolute():
+            out_dir = Path(config.get("project_root_dir", ".")) / out_dir
+        feed_dir = out_dir / feed_id
+        feed_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{feed_id}_{frame_index}_{int(now * 1000)}.jpg"
+        out_path = feed_dir / fname
+        jpeg_quality = int(cfg.get("jpeg_quality", 85))
+        ok, buf = cv2.imencode(".jpg", frame,
+                               [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
+        if not ok:
+            return False
+        out_path.write_bytes(buf.tobytes())
+        rec = sample_record(feed_id, frame_index, now, band, formatted_dets,
+                            image_relpath=str(out_path))
+        if db_queue is not None:
+            db_queue.put_nowait({"type": "negative_sample", "data": rec})
+        logger.info(
+            f"[{feed_id}] hard-negative sample captured: {fname} "
+            f"({rec['n_band_detections']}/{rec['n_detections']} band dets)"
+        )
+        return True
+    except Exception as e:
+        logger.debug(f"[{feed_id}] hard-negative capture failed: {e}")
+        return False
 
 
 def _plate_boxes_for_sidecar(core, frame_dims) -> list:
@@ -318,6 +397,10 @@ _COL_LAST_FIRE_BY_FEED: Dict[str, float] = {}
 # Headway metrics: per-feed cumulative violating-pair count (metrics only,
 # headway never emits anomalies -- tailgating owns the incident path).
 _HW_TOTAL_BY_FEED: Dict[str, int] = {}
+# Hard-negative mining per-feed capture state {feed_id: {"last_sample",
+# "hour_samples"}} (cooldown + rolling hourly cap), module-level like the
+# other per-feed analyzers; the image dir resolves per capture from config.
+_NM_STATE_BY_FEED: Dict[str, Dict[str, Any]] = {}
 # Last processed frame index per feed (snapshot sidecar provenance).
 _LAST_FRAME_IDX_BY_FEED: Dict[str, int] = {}
 # Throttle state for publishing the processed-frame frontier above. The
@@ -1125,6 +1208,7 @@ def inference_worker(
                                    _BE_TOTAL_BY_FEED, _BE_LAST_BY_FEED,
                                    _COL_TOTAL_BY_FEED, _COL_LAST_FIRE_BY_FEED,
                                    _HW_TOTAL_BY_FEED,
+                                   _NM_STATE_BY_FEED,
                                    _LAST_FRAME_IDX_BY_FEED, _LAST_IDX_PUB_TS_BY_FEED):
                             _d.pop(feed_id, None)
                         if msg_id and hasattr(slot_q_ref, "ack"):
@@ -1581,6 +1665,16 @@ def inference_worker(
                                 )
                             batch_detections_map[meta_idx] = [d for d in formatted_dets if int(d[1]) not in vru_class_ids]
                             batch_vru_map[meta_idx] = [d for d in formatted_dets if int(d[1]) in vru_class_ids] if vru_enabled else []
+                            # Hard-negative mining: capture this frame when it
+                            # carries uncertain-band detections (pure-predicate
+                            # decision + cooldown/cap inside). Runs here because
+                            # the RAW pixels and the post-filter detection list
+                            # only coexist in this worker.
+                            _capture_hard_negative(
+                                meta.get("frame"), formatted_dets,
+                                meta["feed_id"], meta["frame_index"],
+                                config, db_queue,
+                            )
                             # VRU activation (#7): class IDs 0/1 detected via the
                             # config class list; vru_service.frame_stats consumes the
                             # split-out VRU dets after tracking (see below).

@@ -1067,6 +1067,24 @@ turning_movements:
   min_chord_px: 25.0
   through_max_deg: 30.0
   u_turn_min_deg: 120.0
+# Hard-negative mining (model improvement loop): capture frames whose
+# detections sit in the UNCERTAIN BAND [band_low, band_high) -- too high
+# for the low-confidence recovery path, too low to trust solo -- so the
+# labeling corpus is exactly the frames the detector is unsure about.
+# Disabled by default: an operator opt-in, because samples are RAW
+# pixels (a trainable corpus needs the blur-free frame) -- handle the
+# corpus per the data-protection annex; it lands in gitignored
+# backend/data/hard_negatives and its manifest in negative_samples
+# (prune-covered like the other data tables). Per-feed cooldown + rolling
+# hourly cap bound disk growth (~240 * ~60KB/h per feed by default).
+negative_mining:
+  enabled: false
+  band_low: 0.10
+  band_high: 0.30
+  sample_cooldown_seconds: 5.0
+  max_samples_per_feed_per_hour: 240
+  output_dir: data/hard_negatives
+  jpeg_quality: 85
 # Temporal detection fusion (#6a): average/vote overlapping detections across
 # the last window_frames before tracking; high-confidence detections pass
 # through untouched. Pure post-filter on detector output (temporal_fusion.py).
