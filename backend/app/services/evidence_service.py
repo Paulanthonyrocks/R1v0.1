@@ -48,7 +48,20 @@ class EvidenceService:
         self.config = config
         cfg = config.get("evidence", {})
         self.enabled = cfg.get("enabled", True)
-        self.evidence_dir = Path(cfg.get("dir", "backend/data/evidence"))
+        # Anchor the dir to <root>/backend/data even when this service is
+        # handed an UNRESOLVED raw config dict (incident_manager passes its
+        # own config through). A bare Path("backend/data/evidence") is
+        # CWD-relative and created backend/backend/data/evidence when the app
+        # runs from backend/ (the Dec-15 deploy's start dir). The resolved
+        # AppConfig dump is already absolute and passes through unchanged.
+        ev_dir = cfg.get("dir", "backend/data/evidence")
+        try:
+            from app.config import resolve_project_path
+
+            ev_dir = resolve_project_path(ev_dir)
+        except Exception:
+            ev_dir = str(Path(ev_dir))
+        self.evidence_dir = Path(ev_dir)
         # seal: True (default) = fail closed, i.e. log an error when key
         # material is missing. False = seal only when a key happens to exist.
         self.seal_enabled = cfg.get("seal", True)

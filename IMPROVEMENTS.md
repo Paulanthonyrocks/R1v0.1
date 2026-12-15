@@ -229,6 +229,26 @@ re-verified against the current tree before crossing off.
   writer-freeze probe on the real writer loop in a subprocess. Full per-file
   tree sweep: 3 intended flips vs baseline, zero regressions.
 
+- [x] **Evidence dir doubled-path bug fixed (Dec-15, user-reported)**:
+  `EvidenceService` wrapped the config value `backend/data/evidence` in a
+  bare `Path()` — CWD-relative, unlike `db_path`/`snapshots_dir`/`video_output`/
+  `feeds_config_path`/sample-feed paths which `_resolve_paths` in `app/config.py`
+  anchors to the project root. Correct only when the app starts from the repo
+  root; started from `backend/` (the natural Kaggle pattern) it created
+  `backend/backend/data/evidence` beside the real `backend/data`. Baseline
+  reproduces it; fixed in two places: `_resolve_paths` now anchors
+  `evidence.dir` (and creates it, like snapshots) plus `roads_config_path` /
+  `presets_config_path` (identical CWD-relative shape in services that build
+  `Path(persistence_path)` directly), and `EvidenceService.__init__` itself
+  anchors via the new shared `resolve_project_path()` helper so raw-dict
+  constructions (incident_manager passes its own config through) can't
+  recreate it. The helper handles both repo spellings (`backend/data/x` and
+  bare `data/x` — the pavement router's hand-rolled workaround shows the same
+  convention) and is a no-op for absolute paths. Verified with a subprocess
+  probe over BOTH start dirs (repo root and backend/): evidence/roads/presets
+  all land in `<root>/backend/data`, nothing doubles. Full per-file sweep vs
+  baseline: still only the 3 intended flips, zero regressions.
+
 ## Open — in ROI order
 
 1. DB-corruption root cause still UNKNOWN (local-verifiable hardening is in, see

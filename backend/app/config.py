@@ -177,6 +177,40 @@ class AppConfig(BaseSettings):
     )
 
 
+# The repo's canonical data home is <root>/backend/data. Config values use
+# BOTH spellings ("backend/data/x" and bare "data/x"), and a bare Path() on
+# either is CWD-relative: correct only when the process happens to run from
+# the repo root. Started from backend/ (the natural Kaggle pattern),
+# "backend/data/evidence" becomes backend/backend/data/evidence -- which is
+# exactly what bit the Dec-15 deploy. This helper anchors both spellings to
+# the same physical place regardless of cwd.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def resolve_project_path(path: Any, root: Optional[str] = None) -> str:
+    """Anchor a repo data path to <root>/backend (canonical data home).
+
+    Absolute paths pass through unchanged. "backend/data/x" resolves against
+    the project root; bare "data/x" (and other top-level data dirs) resolves
+    against <root>/backend when that directory exists (the /app-style layout
+    without a backend/ dir falls back to root-relative). Anything else
+    resolves against the project root, matching _resolve_paths.
+    """
+    if not path:
+        return path
+    p = Path(path)
+    if p.is_absolute():
+        return str(p)
+    root_dir = Path(root) if root else _PROJECT_ROOT
+    backend_dir = root_dir / "backend"
+    parts = p.parts
+    if parts and parts[0] == "backend":
+        return str((root_dir / p).resolve())
+    if parts and parts[0] == "data" and backend_dir.is_dir():
+        return str((backend_dir / p).resolve())
+    return str((root_dir / p).resolve())
+
+
 def _resolve_paths(config: AppConfig) -> None:
     """
     Resolves relative paths in the configuration to absolute paths based on the project root.
@@ -224,6 +258,26 @@ def _resolve_paths(config: AppConfig) -> None:
         snap_dir = (root_dir / config.snapshots_dir).resolve()
         snap_dir.mkdir(parents=True, exist_ok=True)
         config.snapshots_dir = str(snap_dir)
+
+    # Evidence dir: was a bare Path() downstream, so "backend/data/evidence"
+    # stayed CWD-relative and landed in backend/backend/data/evidence when the
+    # app ran from backend/ (the Dec-15 deploy's natural start dir). Anchor it
+    # here, and create it like snapshots, so every EvidenceService (router,
+    # incident_manager) inherits an absolute path from the model dump.
+    evidence_cfg = getattr(config, "evidence", None)
+    if isinstance(evidence_cfg, dict):
+        ev_dir = evidence_cfg.get("dir")
+        if ev_dir and not Path(ev_dir).is_absolute():
+            resolved = resolve_project_path(ev_dir, str(root_dir))
+            evidence_cfg["dir"] = resolved
+            Path(resolved).mkdir(parents=True, exist_ok=True)
+
+    # roads/presets JSON paths: same CWD-relative shape (services construct
+    # Path(persistence_path) directly); anchor both spellings consistently.
+    for attr in ("roads_config_path", "presets_config_path"):
+        val = getattr(config, attr, None)
+        if val and not Path(val).is_absolute():
+            setattr(config, attr, resolve_project_path(val, str(root_dir)))
 
     # Resolve sample feed paths in post_startup_processing
     post_startup = config.post_startup_processing
