@@ -64,6 +64,9 @@ class RouteHistoryEntry(BaseModel):
     weather_conditions: Optional[str]
     user_rating: Optional[int]
     feedback: Optional[str]
+    # Set when the route completed off a proactive suggestion: closes the
+    # suggestion feedback loop (log entry -> accepted_and_completed).
+    suggestion_id: Optional[str] = None
 
 
 class UserRoutingProfile(BaseModel):

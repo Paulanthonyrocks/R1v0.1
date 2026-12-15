@@ -1,4 +1,5 @@
 import logging
+from enum import Enum
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta, timezone  # Added timedelta for time-based filtering
 from sqlalchemy import select
@@ -16,6 +17,21 @@ from app.models.proactive_suggestion_feedback_log import ProactiveSuggestionFeed
 from app.models.user_profile import UserProfileModel
 
 logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    """Naive UTC 'now' for tz-naive DateTime columns.
+
+    These tables declare plain ``DateTime`` (no ``timezone=True``). Writing an
+    AWARE datetime into such a column silently drops the offset at the SQLite
+    driver (the stored string is the UTC wall clock either way), so the value
+    the caller holds in memory stays aware while every fresh DB read comes
+    back naive -- comparing the two raises
+    ``TypeError: can't compare offset-naive and offset-aware datetimes``.
+    Writing naive UTC keeps in-memory and read-back values identical; the
+    stored bytes are unchanged (UTC wall clock).
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 # Pydantic model for common travel patterns
@@ -58,17 +74,20 @@ class PersonalizedRoutingService:
             raise RuntimeError("Database async engine not configured.")
 
     async def _get_most_frequent_destination(
-        self, user_id: str
+        self, user_id: str, limit: Optional[int] = None
     ) -> Optional[Dict[str, Any]]:
         """
         Helper method to find the most frequent destination for a user from their route history.
+        When limit is set, only the most recent N history rows are considered.
         """
         async with self._db_manager.get_session() as session:
             try:
-                # Fetch all route history for the user
+                # Fetch route history for the user (newest first when capped)
                 stmt = select(RouteHistoryModel).filter(
                     RouteHistoryModel.user_id == user_id
                 )
+                if limit is not None and limit > 0:
+                    stmt = stmt.order_by(RouteHistoryModel.start_time.desc()).limit(limit)
                 result = await session.execute(stmt)
                 history_records = result.scalars().all()
 
@@ -76,11 +95,14 @@ class PersonalizedRoutingService:
                     return None
 
                 # Group by end_location and count occurrences
+                # Key with json.dumps (str() is single-quoted repr, which
+                # json.loads below cannot parse -- that round-trip always
+                # raised and made this method return None for every caller).
+                import json
+
                 destination_counts = {}
                 for record in history_records:
-                    end_loc_str = str(
-                        record.end_location
-                    )  # Convert dict to string for hashing
+                    end_loc_str = json.dumps(record.end_location, sort_keys=True)
                     if end_loc_str:
                         destination_counts[end_loc_str] = (
                             destination_counts.get(end_loc_str, 0) + 1
@@ -89,15 +111,23 @@ class PersonalizedRoutingService:
                 if not destination_counts:
                     return None
 
-                # Find the most frequent destination
-                most_frequent_dest_str = max(
-                    destination_counts, key=destination_counts.get
-                )
+                # Only a single clear winner counts: when two destinations tie
+                # for the top count the history is ambiguous and a proactive
+                # nudge would be arbitrary, so return None.
+                top_count = max(destination_counts.values())
+                winners = [
+                    key for key, count in destination_counts.items()
+                    if count == top_count
+                ]
+                if len(winners) > 1:
+                    logger.info(
+                        f"No single most-frequent destination for user {user_id} "
+                        f"({len(winners)}-way tie at count {top_count})."
+                    )
+                    return None
+                most_frequent_dest_str = winners[0]
 
                 # Convert back to original dictionary format
-                # This assumes the string conversion is reversible, which it should be for simple dicts
-                import json
-
                 most_frequent_destination = json.loads(most_frequent_dest_str)
                 return most_frequent_destination
 
@@ -113,7 +143,85 @@ class PersonalizedRoutingService:
                 )
                 return None
 
-    # ... (existing methods like get_personalized_route, record_route_history, etc.)
+    async def record_route_history(self, entry: RouteHistoryEntry) -> None:
+        """
+        Persist a completed route in the user's history.
+
+        When the entry carries a ``suggestion_id`` (route completed off a
+        proactive suggestion), the matching feedback-log row is flipped to
+        ``accepted_and_completed`` so the suggestion loop closes.
+        Datetimes are normalized to naive UTC: the columns are tz-naive
+        DateTime, and a stored aware value silently loses its offset at the
+        driver while in-memory values keep it (fresh reads then compare with
+        TypeError). Conversions go through UTC so non-UTC aware inputs land
+        as the correct UTC wall clock.
+        """
+
+        def _naive_utc(dt):
+            if dt is None:
+                return None
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
+            return dt.replace(tzinfo=None)
+
+        preference = (
+            entry.route_preference_used.value
+            if isinstance(entry.route_preference_used, Enum)
+            else entry.route_preference_used
+        )
+        road_types = [
+            rt.value if isinstance(rt, Enum) else rt for rt in entry.road_types_used
+        ]
+
+        async with self._db_manager.get_session() as session:
+            try:
+                session.add(
+                    RouteHistoryModel(
+                        id=entry.route_id,
+                        user_id=entry.user_id,
+                        start_location=entry.start_location,
+                        end_location=entry.end_location,
+                        start_time=_naive_utc(entry.start_time),
+                        end_time=_naive_utc(entry.end_time),
+                        route_preference_used=preference,
+                        road_types_used=road_types,
+                        distance_km=entry.distance_km,
+                        duration_minutes=entry.duration_minutes,
+                        traffic_conditions=entry.traffic_conditions,
+                        weather_conditions=entry.weather_conditions,
+                        user_rating=entry.user_rating,
+                        feedback=entry.feedback,
+                    )
+                )
+                await session.flush()
+
+                suggestion_id = getattr(entry, "suggestion_id", None)
+                if suggestion_id:
+                    stmt = select(ProactiveSuggestionFeedbackLog).filter_by(
+                        suggestion_id=suggestion_id
+                    )
+                    result = await session.execute(stmt)
+                    log_entry = result.scalar_one_or_none()
+                    if log_entry:
+                        log_entry.interaction_status = "accepted_and_completed"
+                        logger.info(
+                            f"Suggestion {suggestion_id} marked accepted_and_completed via recorded route."
+                        )
+
+                await session.commit()
+            except SQLAlchemyError as e:
+                logger.error(
+                    f"Database error recording route history for user {entry.user_id}: {e}"
+                )
+                await session.rollback()
+                raise
+            except Exception as e:
+                logger.error(
+                    f"Unexpected error recording route history for user {entry.user_id}: {e}",
+                    exc_info=True,
+                )
+                await session.rollback()
+                raise
 
     async def get_user_common_travel_patterns(
         self, user_id: str, top_n: int = 5, history_limit: int = 200
@@ -323,7 +431,7 @@ class PersonalizedRoutingService:
                 dest_name = f"({most_common_destination.get('latitude')}, {most_common_destination.get('longitude')})"  # Simplified name
 
                 # Query for recent negative feedback for similar suggestions
-                seven_days_ago = datetime.now(timezone.utc) - timedelta(days=7)
+                seven_days_ago = _utcnow() - timedelta(days=7)
 
                 stmt = (
                     select(ProactiveSuggestionFeedbackLog)
@@ -377,7 +485,7 @@ class PersonalizedRoutingService:
                         "message": suggestion_text,
                     },
                     interaction_status="suggested",
-                    timestamp=datetime.now(timezone.utc),
+                    timestamp=_utcnow(),
                 )
                 session.add(suggestion_log_entry)
                 await session.commit()
@@ -446,7 +554,7 @@ class PersonalizedRoutingService:
                 # Save updated profile
                 if profile_record:
                     profile_record.profile_data = updated_profile.model_dump()
-                    profile_record.updated_at = datetime.now(timezone.utc)
+                    profile_record.updated_at = _utcnow()
                 else:
                     session.add(
                         UserProfileModel(
@@ -534,7 +642,7 @@ class PersonalizedRoutingService:
                     return False
 
                 feedback_log_entry.interaction_status = interaction_status
-                feedback_log_entry.timestamp = datetime.now(timezone.utc)
+                feedback_log_entry.timestamp = _utcnow()
 
                 if feedback_text is not None:
                     feedback_log_entry.user_feedback_text = feedback_text

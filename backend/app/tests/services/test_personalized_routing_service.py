@@ -182,13 +182,17 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
     async def _add_route_history_entry(
         self, session, **kwargs
     ):  # session is SQLAlchemy Session
+        # Naive UTC: the model columns are tz-naive DateTime, and an aware value
+        # silently loses its offset at the SQLite driver (fresh DB reads come
+        # back naive) -- writing naive keeps in-memory and read-back identical.
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
         entry_data = {
             "id": str(uuid.uuid4()),
             "user_id": USER_ID_DB_TEST_1,  # Default, can be overridden
             "start_location": {"latitude": 34.0, "longitude": -118.0, "name": "Start"},
             "end_location": {"latitude": 34.1, "longitude": -118.1, "name": "End"},
-            "start_time": datetime.now(timezone.utc) - timedelta(hours=1),
-            "end_time": datetime.now(timezone.utc),
+            "start_time": now_dt - timedelta(hours=1),
+            "end_time": now_dt,
             "route_preference_used": "fastest",
             "road_types_used": ["highway", "street"],
             "distance_km": 10.0,
@@ -204,7 +208,8 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
     async def _add_suggestion_log_entry(
         self, session, **kwargs
     ):  # session is SQLAlchemy Session
-        now_dt = datetime.now(timezone.utc)
+        # Naive UTC -- same tz-naive column policy as the service writes.
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
         entry_data = {
             "id": str(uuid.uuid4()),
             "suggestion_id": str(uuid.uuid4()),  # Default, can be overridden by kwargs
@@ -249,7 +254,10 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
             "longitude": -118.2437,
             "name": "Downtown LA",
         }
-        self.service._get_most_frequent_destination = MagicMock(
+        # AsyncMock: proactively_suggest_route AWAITS this helper; a sync
+        # MagicMock return makes the await raise TypeError, which the service's
+        # generic except swallows into a None return.
+        self.service._get_most_frequent_destination = AsyncMock(
             return_value=common_dest
         )  # Mock the helper
 
@@ -302,10 +310,13 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
                 },
                 interaction_status="rejected",
                 user_rating=1,
-                created_at=datetime.now(timezone.utc) - timedelta(days=1),
+                created_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1),
             )
 
-        self.service._get_most_frequent_destination = MagicMock(
+        # AsyncMock: this helper is awaited by proactively_suggest_route (a sync
+        # MagicMock here would return None for the wrong reason -- the awaited
+        # call raising TypeError and being swallowed by the generic except).
+        self.service._get_most_frequent_destination = AsyncMock(
             return_value=common_dest
         )
 
@@ -326,7 +337,7 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
                             == "suggested",
                             ProactiveSuggestionFeedbackLog.created_at
                             > (
-                                datetime.now(timezone.utc) - timedelta(minutes=1)
+                                datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
                             ),  # Check for very recent entries
                         )
                     )
@@ -509,9 +520,15 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
             self.assertIn(str(common_destination["longitude"]), suggestion)
             self.assertIn("Proactive suggestion:", suggestion)
 
-            # Check logger call
-            mock_logger.info.assert_any_call(
-                f"Proactive suggestion for user {user_id}: {suggestion}"
+            # Check logger call (the live message carries the suggestion ID)
+            self.assertTrue(
+                any(
+                    f"Proactive suggestion for user {user_id} (ID: "
+                    in call.args[0]
+                    and suggestion in call.args[0]
+                    for call in mock_logger.info.call_args_list
+                ),
+                mock_logger.info.call_args_list,
             )
 
     @patch("app.services.personalized_routing_service.logger")
@@ -549,16 +566,23 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
             user_id=USER_ID_DB_TEST_1,
             start_location={"latitude": 30.0, "longitude": -120.0},
             end_location={"latitude": 30.1, "longitude": -120.1},
+            # Aware input on purpose: record_route_history normalizes to naive
+            # UTC (astimezone(utc).replace(tzinfo=None)) before the tz-naive
+            # column write.
             start_time=datetime.now(timezone.utc) - timedelta(minutes=30),
             end_time=datetime.now(timezone.utc),
-            route_preference_used="fastest",
+            route_preference_used="least_traffic",
             road_types_used=["highway"],
             distance_km=5.0,
             duration_minutes=10.0,
             traffic_conditions="light",
+            weather_conditions="clear",
+            user_rating=None,
+            feedback=None,
         )
-        # Manually set suggestion_id as it's not part of the Pydantic model schema
-        setattr(route_entry_pydantic, "suggestion_id", suggestion_to_accept)
+        # Link the completed route back to the proactive suggestion that
+        # produced it (declared optional field on RouteHistoryEntry).
+        route_entry_pydantic.suggestion_id = suggestion_to_accept
 
         await self.service.record_route_history(route_entry_pydantic)
 
@@ -702,12 +726,14 @@ class TestPersonalizedRoutingServiceWithDb(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(patterns), 1)
         self.assertEqual(patterns[0].frequency_score, 2)
-        # Check if the summary location is one of the originals (e.g. first one added)
+        # The summary comes from the group's most recent record (the query
+        # orders start_time DESC, so group_list[0] is the latest sighting) --
+        # loc1_b at 08:05 is that record here.
         self.assertAlmostEqual(
-            patterns[0].start_location_summary["latitude"], 34.0001, places=4
+            patterns[0].start_location_summary["latitude"], 34.0002, places=4
         )
         self.assertAlmostEqual(
-            patterns[0].start_location_summary["longitude"], -118.0001, places=4
+            patterns[0].start_location_summary["longitude"], -118.0002, places=4
         )
 
 

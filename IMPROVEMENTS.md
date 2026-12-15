@@ -168,15 +168,78 @@ re-verified against the current tree before crossing off.
   on real SQLite (cooldown/cap/window transitions, manifest round-trip with
   meta JSON, malformed rows rejected, prune covers the table).
 
+- [x] **Suite debt cleared + two live bugs fixed through it (Dec-15)**:
+  agent_core circular import — `prediction_scheduler` is now TYPE_CHECKING-only
+  on `AnalyticsService` (annotation-only use; the module-level import made
+  `prediction_scheduler -> app.services package init -> services.py ->
+  feed_manager -> prediction_scheduler` a partial-import cycle whenever
+  prediction_scheduler was imported first); `from __future__ import
+  annotations` added. agent_core test suite: 7 passed.
+  personalized WithDb suite (7 failures, 3 root causes): (a) tz-naive DateTime
+  columns written with AWARE datetimes silently dropped the offset at the SQLite
+  driver — in-memory values stayed aware, fresh reads came back naive,
+  comparisons raised TypeError; the service now writes naive UTC via
+  `_utcnow()` (stored bytes unchanged) and `record_route_history` normalizes
+  via astimezone(utc).replace(tzinfo=None); (b) `str(dict)` round-tripped
+  through `json.loads` in `_get_most_frequent_destination` (single-quoted repr
+  != JSON) — it ALWAYS raised, so no proactive suggestion could ever fire; keys
+  now json.dumps'd and only a single clear winner returns (ties -> None);
+  (c) `POST /routes/history` was a live 500 — `record_route_history` is
+  implemented (RouteHistoryEntry -> RouteHistoryModel, suggestion log flips to
+  accepted_and_completed; `suggestion_id` field added to the model); tests also
+  fixed for AsyncMock-on-awaited-helper (a sync MagicMock made the await raise
+  inside a swallowed generic except = false-green), the (ID: ...) log format,
+  DESC-order group summary, and RouteHistoryEntry's required fields.
+  16/16 service tests + router probes green (TestClient WITHOUT the lifespan
+  block — the lifespan needs the full stack and hangs in a constrained venv).
+  Sibling live 500 discovered, NOT fixed: `POST /routes/personalized` calls
+  `get_personalized_route`, which the service does not implement — blocked on
+  route_optimizer's stub (open item 6).
+- [x] Per-class/lane matrices as first-class CSV columns (Dec-15): the CSV
+  export header now carries `per_class_<class>` / `per_lane_<lane>` blocks built
+  from the sorted union of keys across the returned buckets (deterministic
+  header, blank cells where a key is absent in a bucket, keys CSV-escaped),
+  riding the same one-row-per-(bucket x feed) shape. Verified with a router
+  probe through FastAPI (union/blank/escaping/empty cases).
+- [x] **DB-outage hardening from the Dec-15 run's 29-minute persistence blackout
+  (Dec-15, log-driven)**: vehicle.db corrupted mid-run (quick_check: "On tree
+  page 123797 cell 0: invalid page number 128196"); quarantine worked, then the
+  RECOVERY itself failed (`_create_sqlite_tables` -> `disk I/O error` on the
+  /kaggle mount) and left a VALID-BUT-EMPTY file: quick_check says "ok" on an
+  empty db, so nothing re-triggered recovery and every write failed "no such
+  table" for 29 minutes (7,484 errors, 9 circuit-breaker trips, 66 drop
+  batches, 199 incident-persist losses). Three fixes, all local-verified:
+  (a) `_recover_corrupt_db` now delegates to `_create_fresh_schema_with_retry`
+  — bounded retries, partial file discarded between attempts, and success only
+  reported when tables actually exist (post-state check); (b) the connect-time
+  liveness probe treats "valid file, ZERO tables, age > 60s" as broken state
+  and self-heals under the schema lock (age-gate + lock re-check protect the
+  boot window) — this alone would have capped the Dec-15 outage at ~1 minute;
+  (c) the writer freezes per-item attempt counting while failures are
+  CONSECUTIVE (systemic outage): the old policy burned every queued item's 5
+  attempts within seconds of the DB going down and dropped 66 batches of good
+  data BEFORE the circuit breaker's first pause (probe: old code drops 40/40
+  items in an 6s outage; fixed code drops 0/40). Item-specific failures in a
+  healthy DB are unaffected (they don't produce consecutive failing batches).
+  (d) feed_manager's 9,941 "Failed to parse analytics output item: " warnings
+  were actually db_writes-queue-FULL drops (`queue.Full`'s str() is empty) —
+  now counted and logged with the real cause, rate-limited. Verified: 5/5
+  DB-recovery probes green on real temp files (residue self-heal, boot-window
+  protection, transient-error retry, clean give-up, quarantine e2e) +
+  writer-freeze probe on the real writer loop in a subprocess. Full per-file
+  tree sweep: 3 intended flips vs baseline, zero regressions.
+
 ## Open — in ROI order
 
-1. Inference throughput: CLOSED Sep-15 (68-min run: batch_infer 13-18ms, 5.0 fps/worker,
-   0 drops, free 100%). Only re-open if a future run ingests > 5fps: read the drop-cause
-   split + STAGE-TIMINGS from THAT run first (track_post dominated the frame; a
-   bigger-batch engine trades against it, not instead of it).
-2. Suite debt (local-verifiable — no venv on this box; verify on the host):
-   agent_core circular import; personalized WithDb tz-naive datetimes. Both named in
-   the Done test-gaps entry and left by design; fix before the next pytest sweep.
+1. DB-corruption root cause still UNKNOWN (local-verifiable hardening is in, see
+   Done Dec-15 second entry): the Dec-15 run's vehicle.db corrupted mid-run with
+   "On tree page 123797 cell 0: invalid page number 128196". On the Kaggle box,
+   run `sqlite3 data/vehicle.db.corrupt-* ".recover"` on the quarantined file and
+   compare page counts vs the fresh DB before the next run — the file itself is
+   the only evidence left (ephemeral disk; not reproducible on this box).
+2. Live 500 on `POST /routes/personalized`: `get_personalized_route` is called
+   by the router but does not exist on PersonalizedRoutingService — blocked on
+   the route_optimizer stub (open item 6), not a one-liner.
 3. Perception-quality follow-ups still unbuilt (from suggestions.md, no new models
    needed): (a) super-resolution preprocessing before OCR plate crops (Real-ESRGAN
    distilled); (b) multi-frame plate aggregation — accumulate the best N sharpest
@@ -209,9 +272,8 @@ re-verified against the current tree before crossing off.
    planner-native CSV. 13 unit tests green; DB write+read tiers proven end-to-end on
    real SQLite (a scratch probe caught a real column bug: the rollup query read
    `last_seen` but the movements table column is `timestamp` — fixed).
-   Still open: per-class/lane matrices as first-class CSV columns (they ride the JSON
-   `buckets[].per_lane/per_class` today) and corridor GeoJSON export (needs the road
-   registry join).
+   Still open: corridor GeoJSON export (needs the road
+   registry join) — the per-class/lane CSV columns SHIPPED Dec-15 (see Done).
 
 ## Standing deploy recipe (Kaggle)
 git pull + RESTART backend (pull alone does not deploy). Hosting rebuild for frontend changes.

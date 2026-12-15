@@ -139,14 +139,17 @@ class TestPredictionScheduler(unittest.IsolatedAsyncioTestCase):
         "app.tasks.prediction_scheduler.logger"
     )  # Patch original module logger if self.scheduler.logger isn't used by determine_autonomous_actions
     def test_determine_autonomous_actions(self, mock_module_logger):
-        sample_prediction = {"likelihood_score_percent": 85}
+        # predict_incident_likelihood's real key is 'incident_likelihood'
+        # (0..1 float); the old 'likelihood_score_percent' never existed
+        # (see the 2026-08-24 audit note in _predict_and_notify).
+        sample_prediction = {"incident_likelihood": 0.85}
         sample_location = LocationModel(latitude=10.0, longitude=20.0, name="Test Location")
 
         action = self.scheduler.determine_autonomous_actions(
             sample_prediction, sample_location
         )
 
-        expected_action_substring = "High incident likelihood of 85%"
+        expected_action_substring = "High incident likelihood of 85.0%"
         self.assertIn(expected_action_substring, action)
         self.assertIn(str(sample_location.latitude), action)
         self.assertIn(str(sample_location.longitude), action)
@@ -165,10 +168,10 @@ class TestPredictionScheduler(unittest.IsolatedAsyncioTestCase):
     ):
         sample_location = LocationModel(latitude=34.0522, longitude=-118.2437, name="Test Location")
         mock_prediction_result = {
-            "likelihood_score_percent": 90,
+            "incident_likelihood": 0.9,
             "recommendations": ["Slow down"],
             "message": "High likelihood of incident.",
-            "severity": "high",
+            "severity": "error",  # GeneralNotification accepts info|warning|error
             "suggested_actions": ["Deploy resources"],
         }
         mock_action_string = "Test action: dispatch drones"
@@ -203,10 +206,11 @@ class TestPredictionScheduler(unittest.IsolatedAsyncioTestCase):
         )
 
         notification_payload = sent_message_model.data
-        self.assertIsInstance(notification_payload, GeneralNotification)
-        self.assertIn("Traffic Prediction - Test Location", notification_payload.title)
-        self.assertEqual(notification_payload.severity, "high")
-        self.assertEqual(notification_payload.suggested_actions, ["Deploy resources"])
+        # data rides the wire as a dict (WebSocketMessage.data is a dict field)
+        self.assertIsInstance(notification_payload, dict)
+        self.assertIn("Traffic Prediction - Test Location", notification_payload["title"])
+        self.assertEqual(notification_payload["severity"], "error")
+        self.assertEqual(notification_payload["suggested_actions"], ["Deploy resources"])
 
 
         # Check logging within _predict_and_notify

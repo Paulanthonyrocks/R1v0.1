@@ -569,8 +569,11 @@ async def get_count_matrix(
     summary="Count matrix as CSV (planner-native export)",
     description=(
         "Same series as /count-matrix, exported CSV (one row per "
-        "bucket x feed, movement counts as trailing columns). Directly "
-        "loadable by spreadsheet/TMAS tooling."
+        "bucket x feed). Turning-movement counts, per-class means and "
+        "per-lane means are first-class columns: the class/lane key set "
+        "is the sorted union across the returned buckets, so the header "
+        "is deterministic and stable for a given class/lane vocabulary. "
+        "Directly loadable by spreadsheet/TMAS tooling."
     ),
 )
 async def export_count_matrix_csv(
@@ -585,11 +588,36 @@ async def export_count_matrix_csv(
         logger.warning(f"Count matrix CSV export failed: {e}")
         matrix = {"buckets": []}
     from fastapi.responses import Response
+    buckets = matrix.get("buckets", []) or []
+    # First-class per-class / per-lane columns: build the key set from the
+    # UNION of keys across buckets (a lane or class may appear in only one
+    # bucket of the window), sorted so the header is deterministic. Keys
+    # ride the header verbatim (escaped) because lane ids are operator-
+    # defined strings.
+    class_keys = sorted({
+        k for row in buckets
+        if isinstance(row.get("per_class"), dict)
+        for k in row["per_class"]
+    })
+    lane_keys = sorted({
+        k for row in buckets
+        if isinstance(row.get("per_lane"), dict)
+        for k in row["per_lane"]
+    })
     header = ["bucket_iso", "bucket_ts", "feed_id", "samples", "vehicles_avg",
               "speed_avg", "congestion_avg", "left", "right", "through", "u_turn"]
-    lines = [",".join(header)]
-    for row in matrix.get("buckets", []):
+    header += [f"per_class_{c}" for c in class_keys]
+    header += [f"per_lane_{l}" for l in lane_keys]
+    lines = [",".join(_csv_cell(h) for h in header)]
+
+    def _num(v):
+        return "" if v is None else str(v)
+
+    for row in buckets:
         mv = row.get("movements") or {}
+        per_class = row.get("per_class") if isinstance(row.get("per_class"), dict) else {}
+        per_lane = row.get("per_lane") if isinstance(row.get("per_lane"), dict) else {}
+
         cells = [
             datetime.fromtimestamp(row.get("bucket_ts", 0), tz=timezone.utc).isoformat(),
             str(row.get("bucket_ts", "")),
@@ -603,6 +631,8 @@ async def export_count_matrix_csv(
             str(mv.get("through", 0) or 0),
             str(mv.get("u_turn", 0) or 0),
         ]
+        cells += [_num(per_class.get(c)) for c in class_keys]
+        cells += [_num(per_lane.get(l)) for l in lane_keys]
         # CSV-escape: quote a cell if it holds a comma/quote/newline.
         lines.append(",".join(_csv_cell(c) for c in cells))
     return Response(content="\n".join(lines) + "\n", media_type="text/csv",

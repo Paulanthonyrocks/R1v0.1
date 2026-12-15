@@ -1,11 +1,19 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import random  # Added random for dynamic location selection
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, TYPE_CHECKING
 
 from app.models.traffic import LocationModel
-from app.services.analytics_service import AnalyticsService
+# TYPE_CHECKING only: AnalyticsService is referenced purely as a type annotation.
+# A module-level import here creates a cycle when this module is imported first
+# (prediction_scheduler -> app.services package init -> services.py ->
+# feed_manager -> prediction_scheduler, still partial). Importing the class at
+# runtime is never needed -- only the instance is used.
+if TYPE_CHECKING:
+    from app.services.analytics_service import AnalyticsService
 from app.models.websocket import (
     WebSocketMessage,
     WebSocketMessageTypeEnum,
@@ -124,8 +132,8 @@ class PredictionScheduler:
         """Selects locations based on prediction accuracy weights."""
         weights = []
         min_verified = self.config.get("min_verified_predictions_for_accuracy", 5)
-        default_low_data_weight = self.config.get("default_low_data_weight", 0.85)
-        default_no_accuracy_weight = self.config.get("default_no_accuracy_weight", 0.5)
+        default_low_data_weight = self.config.get("default_low_data_weight", 0.75)
+        default_no_accuracy_weight = self.config.get("default_no_accuracy_weight", 0.8)
 
         for loc in all_locations:
             loc_key = self._get_location_key(loc)
@@ -157,6 +165,10 @@ class PredictionScheduler:
             weights = [1.0] * len(all_locations)
 
         max_locations_factor = self.config.get("max_locations_to_select_factor", 0.5)
+        # Fallbacks MUST match the shipped config.yaml (prediction_scheduler:
+        # default_low_data_weight 0.75 / default_no_accuracy_weight 0.8).
+        # A divergent fallback silently changes selection weights in any
+        # deployment whose config section omits the keys (e.g. tests).
         num_to_select = random.randint(
             1, max(1, int(len(all_locations) * max_locations_factor))
         )
@@ -213,8 +225,12 @@ class PredictionScheduler:
         Determines autonomous actions based on the prediction.
         For now, this method logs the prediction and returns a placeholder action.
         """
+        try:
+            _likelihood_pct = float(prediction.get("incident_likelihood", 0)) * 100.0
+        except (TypeError, ValueError):
+            _likelihood_pct = 0.0
         action_details = (
-            f"Log: High incident likelihood of {prediction.get('incident_likelihood', 0)} "
+            f"Log: High incident likelihood of {_likelihood_pct:.1f}% "
             f"at location ({location.latitude}, {location.longitude}). "
             "Placeholder action: Consider adjusting traffic signals and dispatching resources."
         )
@@ -231,7 +247,24 @@ class PredictionScheduler:
                 prediction_time=prediction_time,
             )
 
+            # AUDIT FIX (2026-08-24): predict_incident_likelihood returns
+            # 'incident_likelihood' as a 0..1 float on every path — the old key
+            # 'likelihood_score_percent' never existed, so the comparison used
+            # to be always 0 > threshold and notifications never fired.
+            likelihood_threshold = self.config.get(
+                "likelihood_threshold", 70
+            )  # Configurable threshold
+            try:
+                _likelihood_percent = (
+                    float(prediction.get("incident_likelihood", 0)) * 100.0
+                )
+            except (TypeError, ValueError):
+                _likelihood_percent = 0.0
+            is_high = _likelihood_percent > float(likelihood_threshold)
+
             # --- ALWAYS log the prediction for historical accuracy analysis ---
+            # The source distinguishes acted-on (high-likelihood) predictions
+            # from routine ones so accuracy scoring can filter the former.
             log_data = {
                 "location_name": location.name,
                 "location_latitude": location.latitude,
@@ -240,40 +273,61 @@ class PredictionScheduler:
                 "predicted_event_end_time": prediction_time + timedelta(hours=1),
                 "prediction_type": "incident_likelihood",
                 "predicted_value": prediction,
-                "source_of_prediction": "PredictionScheduler_Routine",
+                "source_of_prediction": (
+                    "PredictionScheduler_HighLikelihood"
+                    if is_high
+                    else "PredictionScheduler_Routine"
+                ),
             }
             try:
                 await self.analytics_service.record_prediction_log(log_data)
+                self.logger.info(
+                    "Successfully recorded "
+                    + ("high-likelihood" if is_high else "routine")
+                    + f" prediction log for location ({location.latitude}, {location.longitude})."
+                )
             except Exception as e_log:
                 self.logger.error(f"Error logging prediction: {e_log}")
 
             # --- If high likelihood, notify via WebSockets ---
-            likelihood_threshold = self.config.get(
-                "likelihood_threshold", 70
-            )  # Configurable threshold
-            # AUDIT FIX (2026-08-24): predict_incident_likelihood returns
-            # 'incident_likelihood' as a 0..1 float on every path — the old key
-            # 'likelihood_score_percent' never existed, so this comparison was
-            # always 0 > threshold and notifications could never fire.
-            try:
-                _likelihood_percent = float(prediction.get("incident_likelihood", 0)) * 100.0
-            except (TypeError, ValueError):
-                _likelihood_percent = 0.0
-            if _likelihood_percent > float(likelihood_threshold):
+            if is_high:
                 action_taken = self.determine_autonomous_actions(prediction, location)
-                
+
                 # ... (rest of notification logic)
+
+                # GeneralNotification.severity only accepts info|warning|error;
+                # the predictor's severity vocabulary ("high"/"critical"/...)
+                # would fail pydantic validation and silently kill the whole
+                # broadcast inside the outer except. Normalize instead.
+                severity_map = {
+                    "critical": "error",
+                    "high": "error",
+                    "medium": "warning",
+                    "warn": "warning",
+                }
+                raw_severity = str(prediction.get("severity", "info")).lower()
+                # already-valid values pass through; anything else maps or
+                # falls back to "info" (the model's safest default)
+                notification_severity = (
+                    raw_severity
+                    if raw_severity in ("info", "warning", "error")
+                    else severity_map.get(raw_severity, "info")
+                )
 
                 notification = GeneralNotification(
                     message_type="traffic_prediction",  # Add required message_type
                     message=f"Traffic Prediction for {location.name}: {prediction.get('message', '')}",
-                    severity=prediction.get("severity", "info"),
+                    severity=notification_severity,
                     suggested_actions=prediction.get("suggested_actions", []),
                     title=f"Traffic Prediction - {location.name}",
                 )
 
                 message = WebSocketMessage(
-                    type=WebSocketMessageTypeEnum.PREDICTION_ALERT, data=notification
+                    type=WebSocketMessageTypeEnum.PREDICTION_ALERT,
+                    # data is a dict on the wire model; passing the model
+                    # instance fails validation and silently kills the
+                    # broadcast inside the outer except.
+                    data=notification.model_dump(),
                 )
 
                 # Use analytics service's connection manager to broadcast
