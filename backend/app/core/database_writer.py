@@ -357,10 +357,21 @@ def database_writer_process(
                     # unbounded re-enqueue turns every failure into log spam
                     # and unbounded queue growth. Items that exhausted their
                     # attempts are dropped here.
+                    # EXCEPTION -- systemic outage: while failures are
+                    # CONSECUTIVE (the DB is down / recovering, not a few bad
+                    # items), per-item attempts are FROZEN. The Dec-15 run
+                    # burned every queued item's 5 attempts within seconds of
+                    # the corruption and dropped 66 batches of perfectly good
+                    # data BEFORE the circuit breaker's first 30s pause -- the
+                    # outage, not the data, was what needed to recover.
+                    # Item-specific failures don't produce consecutive failing
+                    # batches (the rest of each batch succeeds, resetting the
+                    # counter), so they still age out exactly as before.
+                    systemic_outage = consecutive_failures > 0
                     bounded = []
                     attempts_dropped = 0
                     for item in failed_items:
-                        if isinstance(item, dict):
+                        if isinstance(item, dict) and not systemic_outage:
                             item["_attempts"] = item.get("_attempts", 0) + 1
                             if item["_attempts"] >= _MAX_ITEM_ATTEMPTS:
                                 attempts_dropped += 1

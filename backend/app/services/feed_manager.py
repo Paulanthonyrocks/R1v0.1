@@ -2079,8 +2079,29 @@ class FeedManager:
                             "type": "feed_metrics",
                             "data": build_feed_metrics_record(feed_id, feed_metrics),
                         })
+                    except queue.Full:
+                        # RedisQueue.put_nowait raises stdlib queue.Full, whose
+                        # str() is EMPTY -- so the Dec-15 run's 9,941 identical
+                        # "Failed to parse analytics output item: " warnings
+                        # were actually db_writes-queue-full DROPS (the writer
+                        # was circuit-broken during the DB outage). Count them
+                        # and name the real cause, rate-limited, so an operator
+                        # sees the truth instead of a phantom parse bug.
+                        self._db_queue_full_drops = (
+                            getattr(self, "_db_queue_full_drops", 0) + 1
+                        )
+                        if (
+                            self._db_queue_full_drops == 1
+                            or self._db_queue_full_drops % 500 == 0
+                        ):
+                            self.logger.warning(
+                                f"db_writes queue FULL: dropped "
+                                f"{self._db_queue_full_drops} feed_metrics item(s) "
+                                "so far this run (DB writer backlog -- check for "
+                                "circuit-breaker trips in the db writer logs)."
+                            )
                     except Exception as e:
-                        self.logger.warning(f"Failed to parse analytics output item: {e}")
+                        self.logger.warning(f"Failed to parse analytics output item: {e!r}")
                 
                 # Brief yield
                 await asyncio.sleep(0.001 if len(items) >= 100 else 0.005)

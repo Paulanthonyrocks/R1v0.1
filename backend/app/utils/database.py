@@ -72,6 +72,16 @@ def _is_corruption_error(exc: BaseException) -> bool:
 _SCHEMA_LOCK_KEY = "r1:sqlite_schema_init_lock"
 _SCHEMA_LOCK_TTL = 120
 
+# A valid SQLite file with ZERO tables is the residue of a failed mid-run
+# recovery (quarantine moved the corrupt file aside, then CREATE hit a
+# transient mount error and left an empty file). quick_check says "ok", so
+# nothing downstream notices and every write fails with "no such table" for
+# the rest of the run (Dec-15: 29 minutes of exactly that). The probe treats
+# this as a broken state and re-inits it -- but only once the file is older
+# than this, so a genuinely fresh boot (schema lock owner mid-init) is never
+# quarantined out from under the lock owner.
+_EMPTY_DB_SELF_HEAL_MIN_AGE = 60.0
+
 # Register SQLite adapters for numpy types to prevent them from being stored as blobs
 def _register_sqlite_adapters():
     try:
@@ -567,6 +577,35 @@ class DatabaseManager:
                         self._last_quick_check = now
                         if qc is not None and qc[0] != "ok":
                             raise sqlite3.DatabaseError(f"malformed (quick_check: {qc[0]})")
+                    # Failed-recovery residue: valid file (quick_check: ok) but
+                    # zero tables. quick_check can never catch this, so nothing
+                    # else will -- every write just fails "no such table" until
+                    # something re-inits. Age-gated so a fresh boot's lock-owner
+                    # mid-init is left alone; repaired under the schema lock.
+                    if conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                    ).fetchone()[0] == 0:
+                        age = self._db_file_age_seconds(path)
+                        if age > _EMPTY_DB_SELF_HEAL_MIN_AGE:
+                            if conn is not None:
+                                conn.close()
+                                conn = None
+                            logger.error(
+                                f"SQLite DB {self.sqlite_db_path} passed the liveness "
+                                f"probe but has no tables (age {age:.0f}s > "
+                                f"{_EMPTY_DB_SELF_HEAL_MIN_AGE:.0f}s): failed-recovery "
+                                "residue detected at connect time."
+                            )
+                            if self._self_heal_empty_db():
+                                conn = self._recover_corrupt_db_and_connect()
+                                if conn is not None:
+                                    return conn
+                            if attempt < 2:
+                                time.sleep(0.25 * (attempt + 1))
+                                continue
+                            raise DatabaseError(
+                                "DB has no schema and self-heal did not succeed"
+                            )
                 except sqlite3.DatabaseError as e:
                     if conn is not None:
                         conn.close()
@@ -715,34 +754,122 @@ class DatabaseManager:
         path = Path(self.sqlite_db_path)
         if path.exists():
             return False  # quarantine failed; surface the original error
-        try:
-            conn = sqlite3.connect(str(path), timeout=10.0)
+        return self._create_fresh_schema_with_retry(path)
+
+    def _create_fresh_schema_with_retry(self, path: Path) -> bool:
+        """Create the schema on a fresh (empty-path) file, with bounded
+        retries and a POST-STATE check.
+
+        A single CREATE attempt can hit a transient mount error
+        ("disk I/O error" on Kaggle's /kaggle/working, Dec-15 run) and leave
+        behind a VALID BUT EMPTY file: quick_check then says "ok", nothing
+        re-triggers recovery, and every write fails "no such table" for the
+        rest of the run. So retry the DDL on failure, delete the partial file
+        between attempts, and only report success when tables actually exist.
+        """
+        for attempt in range(1, 4):
+            n_tables = 0
             try:
-                cursor = conn.cursor()
-                self._create_sqlite_tables(cursor)
-                self._migrate_sqlite_database(cursor)
-                conn.commit()
-            finally:
-                conn.close()
-            orm_engine = create_engine(f"sqlite:///{path}")
-            try:
-                Base.metadata.create_all(orm_engine)
-            finally:
-                orm_engine.dispose()
-            # Re-point this process's async engine at the new file so pooled
-            # connections stop writing into the quarantined inode.
-            try:
-                self.async_engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
-                self.async_session_factory = sessionmaker(
-                    self.async_engine, class_=AsyncSession, expire_on_commit=False
+                conn = sqlite3.connect(str(path), timeout=10.0)
+                try:
+                    cursor = conn.cursor()
+                    self._create_sqlite_tables(cursor)
+                    self._migrate_sqlite_database(cursor)
+                    conn.commit()
+                    n_tables = conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                    ).fetchone()[0]
+                finally:
+                    conn.close()
+                if n_tables > 0:
+                    orm_engine = create_engine(f"sqlite:///{path}")
+                    try:
+                        Base.metadata.create_all(orm_engine)
+                    finally:
+                        orm_engine.dispose()
+                    # Re-point this process's async engine at the new file so
+                    # pooled connections stop writing into a stale inode.
+                    try:
+                        self.async_engine = create_async_engine(
+                            f"sqlite+aiosqlite:///{path}"
+                        )
+                        self.async_session_factory = sessionmaker(
+                            self.async_engine,
+                            class_=AsyncSession,
+                            expire_on_commit=False,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"Could not recreate async engine after recovery: {e}"
+                        )
+                    logger.error(
+                        f"Fresh SQLite DB created at {path} after mid-run "
+                        f"corruption recovery ({n_tables} tables, "
+                        f"attempt {attempt}/3)."
+                    )
+                    return True
+                logger.error(
+                    f"Schema creation left an EMPTY db at {path} "
+                    f"(attempt {attempt}/3); discarding and retrying."
                 )
             except Exception as e:
-                logger.warning(f"Could not recreate async engine after recovery: {e}")
-            logger.error(f"Fresh SQLite DB created at {path} after mid-run corruption recovery.")
-            return True
-        except Exception as e:
-            logger.error(f"Mid-run corruption recovery failed: {e}", exc_info=True)
+                logger.error(
+                    f"Mid-run corruption recovery attempt {attempt}/3 failed: {e}",
+                    exc_info=True,
+                )
+            # Discard the partial file so the next attempt starts clean.
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            if attempt < 3:
+                time.sleep(0.5 * attempt)
+        return False
+
+    def _db_file_age_seconds(self, path: Path) -> float:
+        try:
+            return max(0.0, time.time() - path.stat().st_mtime)
+        except OSError:
+            return 0.0
+
+    def _self_heal_empty_db(self) -> bool:
+        """Repair a valid-but-tableless db (failed-recovery residue).
+
+        Takes the schema lock so exactly one process repairs; re-checks
+        emptiness under the lock (another process may have just fixed it) and
+        never quarantines a file that already has a schema. Returns True when
+        this process performed the repair.
+        """
+        if not self.sqlite_db_path:
             return False
+        if not self._try_acquire_schema_lock():
+            return False  # another process owns the repair
+        try:
+            path = Path(self.sqlite_db_path)
+            if path.exists():
+                try:
+                    probe = sqlite3.connect(str(path), timeout=5.0)
+                    try:
+                        n = probe.execute(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                        ).fetchone()[0]
+                    finally:
+                        probe.close()
+                    if n > 0:
+                        return False  # repaired while we waited for the lock
+                except sqlite3.Error:
+                    return False
+            logger.error(
+                f"SQLite DB {self.sqlite_db_path} is valid but has NO tables "
+                "(failed mid-run recovery residue); quarantining and recreating "
+                "the schema."
+            )
+            self._quarantine_corrupt_db(force=True)
+            if path.exists():
+                return False  # quarantine failed
+            return self._create_fresh_schema_with_retry(path)
+        finally:
+            self._release_schema_lock()
 
     def _initialize_sqlite_database(self):
         if not self.sqlite_db_path:
