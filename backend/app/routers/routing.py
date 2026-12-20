@@ -67,7 +67,13 @@ async def get_personalized_route(
                 detail="User ID in request does not match authenticated user",
             )
 
-        return await routing_service.get_personalized_route(request)
+        # Honest refusal (matches POST /optimize below): PersonalizedRoutingService
+        # has no get_personalized_route() implementation because route_optimizer.py
+        # runs on a hardcoded 5x5 grid with dummy sensor inputs and no road network.
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Personalized routing is not available: no road network is wired up.",
+        )
 
     except HTTPException:
         raise
