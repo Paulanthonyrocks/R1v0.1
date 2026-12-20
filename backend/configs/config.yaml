@@ -656,6 +656,32 @@ ocr_engine:
   # Ensure every crop is upscaled to at least this width before OCR (EasyOCR needs
   # ~140px for reliable recognition); capped at 480.
   plate_min_target_w: 140
+  # Plate-read aggregation + acceptance gating (app/services/plate_ocr.py):
+  # reads accumulate in a bounded per-track ring (plate_max_reads); aggregate()
+  # runs a confidence-weighted char-level majority vote; a vote only lands on
+  # the track when it clears plate_min_confidence/plate_min_votes and never
+  # degrades a stronger existing plate (new_conf >= current_conf).
+  plate_max_reads: 10
+  plate_min_confidence: 0.5
+  plate_min_votes: 1
+  # Gemini OCR returns no calibrated confidence; this nominal value is
+  # ASSUMED, not measured -- it only gates acceptance of Gemini reads.
+  gemini_plate_confidence: 0.9
+  # Optional super-resolution for plate crops before OCR. Honest fallback:
+  # when superres_enabled is true but the neural backend (realesrgan weights
+  # at superres_model_path) is missing or fails, the crop falls back to
+  # bicubic + unsharp/CLAHE -- the OCR diagnostic log's method_used field
+  # says which actually ran. Requires `realesrgan` + `basicsr` packages.
+  superres_enabled: false
+  superres_backend: "realesrgan"
+  superres_model_path: ""
+  superres_scale: 2
+  superres_half: false
+  # Classical enhancement of the upscaled crop (applies even when superres
+  # is off, if this is true): unsharp mask + CLAHE contrast.
+  plate_enhance_unsharp: false
+  plate_unsharp_strength: 0.8
+  plate_clahe_clip: 1.5
   use_gemini_ocr: false
   # EasyOCR GPU contends for the same 2 T4s already running YOLO+ReID (CUDA
   # thrash / throughput drop). CPU is the safe default: OCR runs in a bounded

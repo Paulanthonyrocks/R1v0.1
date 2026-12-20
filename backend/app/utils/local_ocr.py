@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 logger = logging.getLogger("app.ml.ocr")
 
@@ -31,25 +31,45 @@ class LocalOCR:
             logger.error(f"Failed to initialize EasyOCR: {e}")
             self.reader = None
 
-    def read_plate(self, image: np.ndarray) -> Optional[str]:
-        """
-        Reads license plate text from a cropped image.
+    def read_plate_with_confidence(self, image: np.ndarray) -> Tuple[Optional[str], float]:
+        """Reads license plate text and mean token confidence from a crop.
+
+        Uses EasyOCR ``detail=1`` so confidence-gated writes and multi-frame
+        majority voting can weight reads honestly. Returns ``(None, 0.0)`` when
+        unavailable, empty, or rejected by plate-shape validation.
         """
         if self.reader is None:
-            return None
+            return None, 0.0
 
         try:
             # EasyOCR works best with BGR or RGB. Our CoreModule provides RGB.
-            # We'll use detail=0 to just get the text strings; the allowlist
-            # constrains recognition to plate characters (A-Z0-9-).
-            results = self.reader.readtext(image, detail=0, allowlist=self.allowlist)
-            
+            # detail=1 returns (bbox, text, confidence) tuples.
+            results = self.reader.readtext(image, detail=1, allowlist=self.allowlist)
+
             if not results:
-                return None
-            
-            # Combine results, usually it's just one or two snippets for a plate.
+                return None, 0.0
+
+            texts: List[str] = []
+            confs: List[float] = []
+            for item in results:
+                if isinstance(item, (list, tuple)) and len(item) >= 3:
+                    t = str(item[1] or "")
+                    try:
+                        c = float(item[2])
+                    except (TypeError, ValueError):
+                        c = 0.0
+                    if t.strip():
+                        texts.append(t)
+                        confs.append(max(0.0, min(1.0, c)))
+                elif isinstance(item, str) and item.strip():
+                    texts.append(item)
+                    confs.append(0.0)
+
+            if not texts:
+                return None, 0.0
+
             # Clean up non-alphanumeric chars often found in plates.
-            combined = "".join(results).replace(" ", "").upper()
+            combined = "".join(texts).replace(" ", "").upper()
             # Plate-shape validation: reject garbage reads (vehicle decals / logos
             # like "MITCHELLLINCC" or "DEMARR" that EasyOCR picks up from the body)
             # by requiring a real plate shape -- alphanumeric, 4-9 chars, and at
@@ -61,9 +81,13 @@ class LocalOCR:
                 or len(combined) > 9
                 or not any(ch.isdigit() for ch in combined)
             ):
-                return None
-            return combined
-            
+                return None, 0.0
+
+            # Weight confidence by token length so short noise doesn't skew it.
+            total_len = sum(len(t) for t in texts) or 1
+            mean_conf = sum(c * len(t) for t, c in zip(texts, confs)) / total_len
+            return combined, max(0.0, min(1.0, float(mean_conf)))
+
         except Exception as e:
             logger.error(f"EasyOCR read failed: {e}")
-            return None
+            return None, 0.0

@@ -31,6 +31,21 @@ except Exception:
     adjust_velocity = None
     select_crop_regions = offset_box = merge_detections = None
 
+# License-plate OCR helpers (pure stdlib): confidence-weighted multi-read
+# aggregation + acceptance gating. Guarded like the blocks above.
+try:
+    from ..services.plate_ocr import (
+        PlateTrackAggregator,
+        compute_sharpness,
+        should_accept_plate_read,
+        upscale_plate_crop,
+    )
+except Exception:
+    PlateTrackAggregator = None
+    compute_sharpness = None
+    should_accept_plate_read = None
+    upscale_plate_crop = None
+
 # Turning movements (pure stdlib, guarded like the perception-quality
 # imports): the sampler rides the tracker's persistent track dict and
 # classify_trajectory runs once per track at on_track_expired.
@@ -355,6 +370,15 @@ class CoreModule:
         self._ocr_in_flight: set = set()
         self._ocr_lock = threading.Lock()
         self._ocr_max_pending = self.config.get("ocr_engine", {}).get("max_pending_jobs", 64)
+        # Per-track plate-read aggregation (confidence-weighted voting) so one
+        # bad EasyOCR read can't overwrite a good plate. See app/services/plate_ocr.py.
+        self._plate_aggregator = (
+            PlateTrackAggregator(
+                max_reads=int(self.config.get("ocr_engine", {}).get("plate_max_reads", 10))
+            )
+            if PlateTrackAggregator is not None
+            else None
+        )
 
         if self.config.get("ocr_engine", {}).get("enabled", False):
             self._init_ocr()
@@ -1262,7 +1286,10 @@ class CoreModule:
                     min_readable = float(ocr_cfg.get("plate_min_target_w", 160))
                     tgt_w = int(min(max(int(sb_w * upscale), min_readable), 480))
                     tgt_h = max(1, int(tgt_w * sb_h / max(1.0, sb_w)))
-                    plate = cv2.resize(sub, (tgt_w, tgt_h), interpolation=cv2.INTER_CUBIC)
+                    if upscale_plate_crop is not None:
+                        plate, _method = upscale_plate_crop(sub, tgt_w, tgt_h, ocr_cfg)
+                    else:
+                        plate = cv2.resize(sub, (tgt_w, tgt_h), interpolation=cv2.INTER_CUBIC)
             else:
                 # 2) Fallback: narrow bottom-center band (bumper region, NOT the
                 # mid-body logo), upscaled to a readable width.
@@ -1286,8 +1313,10 @@ class CoreModule:
                             min_readable = float(ocr_cfg.get("plate_min_target_w", 140))
                             tgt_w = int(min(max(int(bw * upscale), min_readable), 480))
                             tgt_h = max(1, int(tgt_w * bh / max(1.0, bw)))
-                            band = cv2.resize(band, (tgt_w, tgt_h), interpolation=cv2.INTER_CUBIC)
-                            plate = band
+                            if upscale_plate_crop is not None:
+                                plate, _method = upscale_plate_crop(band, tgt_w, tgt_h, ocr_cfg)
+                            else:
+                                plate = cv2.resize(band, (tgt_w, tgt_h), interpolation=cv2.INTER_CUBIC)
                         else:
                             # junk crop -> skip OCR entirely (no executor waste)
                             with self._ocr_lock:
@@ -1308,13 +1337,21 @@ class CoreModule:
         """Worker function for OCR executor."""
         try:
             text = None
+            conf = 0.0
+            ocr_cfg = self.config.get("ocr_engine", {}) or {}
             # 1. Try Gemini OCR via preprocessor if available
             if self.preprocessor:
                 text = self.preprocessor.preprocess_and_ocr(roi)
+                if text:
+                    # Gemini returns no calibrated confidence; honor the
+                    # configured nominal (documented as assumed, not measured).
+                    conf = float(ocr_cfg.get("gemini_plate_confidence", 0.9))
 
             # 2. Fallback to local OCR if Gemini failed or is disabled
             if not text and self.local_ocr:
-                text = self.local_ocr.read_plate(roi)
+                text, conf = self.local_ocr.read_plate_with_confidence(roi)
+
+            sharp = compute_sharpness(roi) if compute_sharpness is not None else 0.0
 
             # OCR diagnostic: log crop size + result so we can see WHY nothing is
             # read (tiny/blurred band → empty, vs a real read). Reads always log;
@@ -1335,7 +1372,12 @@ class CoreModule:
 
             if text:
                 try:
-                    self.ocr_results_queue.put_nowait({"track_id": tid, "plate_text": text})
+                    self.ocr_results_queue.put_nowait({
+                        "track_id": tid,
+                        "plate_text": text,
+                        "confidence": float(conf),
+                        "sharpness": float(sharp),
+                    })
                 except queue.Full:
                     logger.warning(f"[{self.feed_id}] OCR results queue full. Dropping result for {tid}.")
         except Exception as e:
@@ -1486,6 +1528,11 @@ class CoreModule:
                     # into the detect loop). Pass NULL through to both the
                     # SQLite and Timescale writers -- both bind None directly.
                     "license_plate": str(data.get("license_plate", "Unknown")),
+                    # DB column is ocr_confidence (vehicle_tracks); the in-memory
+                    # track key is license_plate_conf (set by _process_ocr_results
+                    # from the plate aggregator). Map it here or the column stays
+                    # NULL forever -- this item dict is the exact row payload.
+                    "ocr_confidence": float(data.get("license_plate_conf", 0.0) or 0.0),
                     "class_id": int(data.get("class_id", -1)),
                     "class_name": str(self.vehicle_type_map.get(data.get("class_id", -1), "unknown")),
                     "confidence": float(data.get("confidence", 0.0)),
@@ -1506,19 +1553,60 @@ class CoreModule:
 
     def _process_ocr_results(self, vehicle_data: Dict[str, TrackData]):
         """
-        Drains the OCR results queue and updates the vehicle track data with detected license plates.
+        Drains the OCR results queue and updates the vehicle track data with
+        detected license plates. Reads go through the per-track aggregator
+        (confidence-weighted voting) so one noisy read can't overwrite a good
+        plate; a read is only written through when it clears should_accept_plate_read
+        against the track's current plate.
 
         Args:
             vehicle_data: Dictionary of current vehicle tracks to update.
         """
+        ocr_cfg = self.config.get("ocr_engine", {}) or {}
+        min_conf = float(ocr_cfg.get("plate_min_confidence", 0.5))
+        min_votes = int(ocr_cfg.get("plate_min_votes", 1))
         try:
             while True:
                 result = self.ocr_results_queue.get_nowait()
-                tid = result["track_id"]
-                if tid in vehicle_data:
-                    vehicle_data[tid]["license_plate"] = result["plate_text"]
+                tid = result.get("track_id")
+                if not tid:
+                    continue
+                text = str(result.get("plate_text") or "").strip().upper()
+                conf = float(result.get("confidence", 0.0) or 0.0)
+                sharp = float(result.get("sharpness", 0.0) or 0.0)
+                if self._plate_aggregator is not None:
+                    self._plate_aggregator.record_read(tid, text, conf, sharp)
+                    plate, pconf, votes = self._plate_aggregator.aggregate(tid)
+                else:
+                    plate, pconf, votes = (text or None), conf, 1
+                track = vehicle_data.get(tid)
+                if track is None or not plate:
+                    continue
+                if should_accept_plate_read is not None:
+                    ok = should_accept_plate_read(
+                        plate, pconf, votes,
+                        track.get("license_plate"),
+                        float(track.get("license_plate_conf", 0.0) or 0.0),
+                        min_confidence=min_conf,
+                        min_votes=min_votes,
+                    )
+                else:  # plate_ocr unavailable: legacy accept-any behavior
+                    ok = True
+                if not ok:
+                    continue
+                prev = str(track.get("license_plate") or "").strip()
+                if prev and prev != plate and prev.lower() != "unknown":
+                    logger.info(
+                        f"[{self.feed_id}] OCR plate update for {tid}: "
+                        f"'{prev}' -> '{plate}' (conf={pconf:.2f}, votes={votes})"
+                    )
+                track["license_plate"] = plate
+                track["license_plate_conf"] = pconf
         except queue.Empty:
             pass
+        finally:
+            if self._plate_aggregator is not None:
+                self._plate_aggregator.prune(vehicle_data.keys())
 
     def cleanup(self):
         """
