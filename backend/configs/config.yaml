@@ -78,6 +78,13 @@ database:
   # deletes them, so count/speed/turn-movement history outlives the raw
   # window. Read path merges rollups (old) + raw feed_metrics (recent).
   rollup_bucket_seconds: 900
+  # Proactive rotation: the database writer swaps vehicle.db for a
+  # VACUUM INTO copy every N minutes, before overlayfs corruption
+  # accumulates (Dec-19 run: three mid-run corruptions at ~27/~47/~66
+  # min). 0 disables. Corruption on /kaggle/working is a matter of
+  # WHEN, not IF -- rotating removes the failure class instead of
+  # healing it after the fact.
+  rotation_interval_minutes: 20
   schema:
     car_color: TEXT
     car_model: TEXT

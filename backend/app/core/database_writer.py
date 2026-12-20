@@ -95,6 +95,13 @@ def database_writer_process(
         return
 
     last_metrics_log = time.time()
+    # Proactive DB rotation state (single-writer process only). Interval
+    # comes from database.rotation_interval_minutes; <= 0 disables (the
+    # sentinel documented on DatabaseConfig -- never "unlimited").
+    rotation_interval_seconds = float(
+        ((config.get("database", {}) or {}).get("rotation_interval_minutes", 0) or 0)
+    ) * 60.0
+    last_rotation = time.time()
 
     def prune_worker():
         """Background thread to prune old data without blocking the main loop."""
@@ -418,6 +425,26 @@ def database_writer_process(
                         q_depth = "unknown"
                     logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, feed_metrics={len(feed_metrics_batch)}, track_summaries={len(track_summary_batch)}, movements={len(movement_batch)}, negative_samples={len(negative_sample_batch)}, safety_events={len(safety_event_batch)}, failures={len(failed_items)}), queue_depth={q_depth}")
                     last_metrics_log = now
+
+                # Proactive DB rotation: swap the live file for a VACUUM INTO
+                # copy BEFORE overlayfs corruption accumulates (Dec-19: three
+                # mid-run corruptions in one 74-min run). Between batches =
+                # no in-flight writes in THIS process; other processes
+                # converge on the new inode by their next operation (per-call
+                # sync connections + NullPool async engine). Skipped while
+                # the previous batch had failures -- a sick DB heals via
+                # corruption recovery first; rotation would just add noise.
+                # Rotation must never abort the writer loop.
+                if (
+                    rotation_interval_seconds > 0
+                    and not failed_items
+                    and (now - last_rotation) >= rotation_interval_seconds
+                ):
+                    try:
+                        if db_manager.rotate_database():
+                            last_rotation = now
+                    except Exception as e:
+                        logger.warning(f"Proactive DB rotation errored: {e}")
 
             except Exception as e:
                 logger.error(f"Error in database writer loop: {e}", exc_info=True)

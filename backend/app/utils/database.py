@@ -19,6 +19,7 @@ from tenacity import (
 from contextlib import asynccontextmanager, contextmanager
 
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 # Removed pymongo top-level imports
@@ -140,6 +141,13 @@ class DatabaseManager:
             (config.get("database", {}) or {}).get("rollup_bucket_seconds", 900)
             or 900
         )
+        # Proactive rotation interval (minutes); <= 0 disables (sentinel:
+        # never "unlimited"). Read by the database writer's loop only --
+        # single-writer discipline keeps the swap coordinated.
+        self.rotation_interval_minutes = int(
+            (config.get("database", {}) or {}).get("rotation_interval_minutes", 0)
+            or 0
+        )
 
         # Initialize databases
         if self.sqlite_db_path:
@@ -178,10 +186,18 @@ class DatabaseManager:
         _get_sqlite_connection()'s journal_mode, busy_timeout, and synchronous
         settings and use SQLite defaults (5s timeout, uncoordinated journal
         mode).
+
+        NullPool: every checkout opens a fresh connection at the CURRENT path
+        inode. A pooled connection created before a mid-run DB rotation /
+        corruption-recovery swap would otherwise keep writing into the stale
+        (orphaned) inode -- silent data loss that never errors. Connection
+        setup on file SQLite is cheap and async writes are batched, so the
+        per-checkout cost is negligible next to the correctness win.
         """
         engine = create_async_engine(
             f"sqlite+aiosqlite:///{path}",
             connect_args={"timeout": 10.0},
+            poolclass=NullPool,
         )
         db_mgr = self
 
@@ -555,6 +571,21 @@ class DatabaseManager:
             except sqlite3.Error:
                 healthy = False
             if healthy:
+                # The caller's liveness probe just failed on this file, but
+                # the recovery re-probe says it is healthy. Do NOT quarantine
+                # silently: Dec-19 16:14 hit exactly this path (quick_check
+                # caught an invalid page, the re-probe passed, and the DB ran
+                # 19 more minutes on the partially corrupt file until it
+                # broke again at 16:33). Log it so the next run's log shows
+                # the file was accepted after a failed probe -- corruption
+                # that is transient or page-local may still progress.
+                logger.warning(
+                    f"SQLite DB {self.sqlite_db_path}: connect-time liveness "
+                    "probe FAILED but the recovery re-probe reports healthy -- "
+                    "accepting the file WITHOUT quarantine. If corruption was "
+                    "real but page-local it may progress; watch for a later "
+                    "quarantine of this file."
+                )
                 probe.row_factory = sqlite3.Row
                 probe.execute("PRAGMA busy_timeout=10000;")
                 probe.execute("PRAGMA synchronous=FULL;")
@@ -574,6 +605,92 @@ class DatabaseManager:
             return conn
         except sqlite3.Error:
             return None
+
+    def rotate_database(self) -> bool:
+        """Proactively swap the live DB for a validated VACUUM INTO copy.
+
+        Corruption on /kaggle/working is a matter of WHEN, not IF (Dec-19:
+        three mid-run 'database disk image is malformed' events at ~27, ~47
+        and ~66 min into one run). Rotating before pages go bad removes the
+        failure class instead of healing it after the fact. The copy is
+        built on a PID-unique temp file, validated (tables exist AND
+        quick_check ok), then swapped in with os.replace -- readers on the
+        old inode finish cleanly, new connections open the fresh file.
+
+        Cross-process convergence needs no coordination: sync connections
+        are opened per call (each save batch takes a fresh connection at
+        the current path), and the async engine runs NullPool (fresh
+        connection per checkout), so every process lands on the new inode
+        by its next operation.
+
+        Call BETWEEN write batches in the single-writer process (the
+        database writer loop). VACUUM INTO is proportional to DB size --
+        the loop stalls for its duration; keep the interval above the
+        batch cadence. Returns True when a fresh file is live.
+        """
+        if not self.sqlite_db_path:
+            return False
+        path = Path(self.sqlite_db_path)
+        if not path.exists():
+            return False
+        tmp_path = path.with_name(
+            f"{path.name}.rotating.{os.getpid()}.{time.time_ns()}"
+        )
+        try:
+            conn = sqlite3.connect(str(path), timeout=10.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=10000;")
+                conn.execute("VACUUM INTO ?", (str(tmp_path),))
+            finally:
+                conn.close()
+            # Validate before swapping: same contract as corruption recovery.
+            vconn = sqlite3.connect(str(tmp_path), timeout=10.0)
+            try:
+                n_tables = vconn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                ).fetchone()[0]
+                qc = vconn.execute("PRAGMA quick_check(1);").fetchone()
+            finally:
+                vconn.close()
+            if n_tables <= 0 or qc is None or qc[0] != "ok":
+                logger.error(
+                    f"DB rotation aborted: rotated copy failed validation "
+                    f"(tables={n_tables}, quick_check={qc[0] if qc else 'none'}); "
+                    "live DB untouched."
+                )
+                return False
+            os.replace(str(tmp_path), str(path))
+            # Sidecars of the OLD inode must not sit next to the fresh file
+            # (a stale -journal/-wal is replayed or rejected against the new
+            # DB on next connect). VACUUM INTO produces one clean file.
+            for suffix in ("-journal", "-wal", "-shm"):
+                side = path.with_name(path.name + suffix)
+                try:
+                    side.unlink()
+                except OSError:
+                    pass
+            # Re-point this process's async engine at the new file; sync
+            # connections are per-call and pick up the new inode on their
+            # own.
+            try:
+                self._configure_sqlite_async_engine(path)
+            except Exception as e:
+                logger.warning(
+                    f"Could not recreate async engine after rotation: {e}"
+                )
+            logger.info(
+                f"SQLite DB rotated proactively (VACUUM INTO, {n_tables} "
+                "tables, quick_check ok); previous file replaced."
+            )
+            return True
+        except sqlite3.Error as e:
+            logger.warning(f"DB rotation failed (live DB untouched): {e}")
+            return False
+        finally:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass  # already swapped in (os.replace) or never created
 
     def _get_sqlite_connection(self) -> sqlite3.Connection:
         if not self.sqlite_db_path:
@@ -745,7 +862,11 @@ class DatabaseManager:
         quarantine = path.with_name(f"{path.name}.corrupt-{stamp}")
         try:
             path.rename(quarantine)
-            for suffix in ("-wal", "-shm"):
+            # -journal is the rollback-journal sidecar (DELETE mode, the
+            # Kaggle mount's mode); a stale journal left next to the fresh
+            # file gets replayed (or rejected) against the new DB on next
+            # connect, so it goes with the corrupt file.
+            for suffix in ("-journal", "-wal", "-shm"):
                 side = path.with_name(path.name + suffix)
                 if side.exists():
                     side.rename(side.with_name(side.name + f".corrupt-{stamp}"))
@@ -792,13 +913,7 @@ class DatabaseManager:
         """
         if not self.sqlite_db_path:
             return False
-        # force=True: the caller's liveness probe already proved the file is
-        # corrupt at the file level (header magic), which quick_check alone
-        # can miss when a hot -wal masks the main file.
-        self._quarantine_corrupt_db(force=True)
         path = Path(self.sqlite_db_path)
-        if path.exists():
-            return False  # quarantine failed; surface the original error
         locked = self._try_acquire_schema_lock()
         if not locked:
             # Another process holds recovery; give it a brief window to finish
@@ -838,6 +953,22 @@ class DatabaseManager:
                         return True
                 except sqlite3.Error:
                     pass
+            # Quarantine UNDER the lock. The Dec-19 run had two processes
+            # quarantine the same file 1ms apart (rename race -- same target
+            # name, one silently lost) and then BOTH recreate: the last
+            # os.replace wins with a different schema (18 vs 21 tables
+            # logged 24ms apart) and batches land in the gap ("no such
+            # table"). Under the lock, a file that vanished means the
+            # winner already moved it -- _quarantine_corrupt_db no-ops on
+            # a missing path, and the re-check above accepted its healthy
+            # file before we ever get here.
+            # force=True: the caller's liveness probe already proved the
+            # file is corrupt at the file level (header magic), which
+            # quick_check alone can miss when a hot -wal masks the main
+            # file.
+            self._quarantine_corrupt_db(force=True)
+            if path.exists():
+                return False  # quarantine failed; surface the original error
             return self._create_fresh_schema_with_retry(path)
         finally:
             self._release_schema_lock()
@@ -869,6 +1000,18 @@ class DatabaseManager:
                     self._create_sqlite_tables(cursor)
                     self._migrate_sqlite_database(cursor)
                     conn.commit()
+                    # ORM tables join the SAME temp file BEFORE validation, so
+                    # the logged table count is the FINAL schema and
+                    # quick_check covers it too. (Dec-19: the count was taken
+                    # pre-create_all, and two processes recovering
+                    # concurrently logged 18 vs 21 tables for the same
+                    # recovery -- indistinguishable from a schema race in the
+                    # logs even after the temp-file design landed.)
+                    orm_engine = create_engine(f"sqlite:///{tmp_path}")
+                    try:
+                        Base.metadata.create_all(orm_engine)
+                    finally:
+                        orm_engine.dispose()
                     n_tables = conn.execute(
                         "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
                     ).fetchone()[0]
@@ -880,11 +1023,6 @@ class DatabaseManager:
                 finally:
                     conn.close()
                 if n_tables > 0:
-                    orm_engine = create_engine(f"sqlite:///{tmp_path}")
-                    try:
-                        Base.metadata.create_all(orm_engine)
-                    finally:
-                        orm_engine.dispose()
                     os.replace(str(tmp_path), str(path))
                     # Re-point this process's async engine at the new file so
                     # pooled connections stop writing into a stale inode.

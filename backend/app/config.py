@@ -32,6 +32,14 @@ class DatabaseConfig(BaseModel):
     # the raw retention window. Declared here because `database` is a typed
     # model: a YAML-only key would be silently dropped by pydantic.
     rollup_bucket_seconds: int = 900
+    # Proactive DB rotation interval (minutes). 0 (or negative) = DISABLED:
+    # the database writer swaps the live SQLite file for a VACUUM INTO copy
+    # every N minutes, BEFORE overlayfs corruption accumulates (Dec-19:
+    # three mid-run 'database disk image is malformed' events at ~27/~47/
+    # ~66 min into one run on /kaggle/working). Declared here because
+    # `database` is a typed model: a YAML-only key would be silently
+    # dropped by pydantic.
+    rotation_interval_minutes: int = 0
     schema_: Dict[str, str] = Field(..., alias='schema')
     timescaledb: Dict[str, Any] = {}
     model_config = ConfigDict(populate_by_name=True)
