@@ -14,6 +14,10 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 os.environ["TF_FORCE_GPU_ALLOW_GROWTH"] = "true"
 
 from app.config import initialize_config
+try:
+    from app.config import resolve_project_path as _resolve_project_path
+except Exception:  # pragma: no cover - standalone import context
+    _resolve_project_path = None
 from app.core.core_module import CoreModule
 from app.utils.monitoring import TrafficMonitor
 from app.utils.process import start_parent_monitor
@@ -235,9 +239,18 @@ def _capture_hard_negative(
             max_per_hour=int(cfg.get("max_samples_per_feed_per_hour", 240)),
         ):
             return False
-        out_dir = Path(cfg.get("output_dir", "data/hard_negatives"))
-        if not out_dir.is_absolute():
-            out_dir = Path(config.get("project_root_dir", ".")) / out_dir
+        raw_out_dir = cfg.get("output_dir", "data/hard_negatives")
+        if _resolve_project_path is not None:
+            out_dir = Path(_resolve_project_path(raw_out_dir, config.get("project_root_dir")))
+        else:
+            out_dir = Path(raw_out_dir)
+            if not out_dir.is_absolute():
+                root = Path(config.get("project_root_dir", "."))
+                backend_dir = root / "backend"
+                if out_dir.parts and out_dir.parts[0] == "data" and backend_dir.is_dir():
+                    out_dir = backend_dir / out_dir
+                else:
+                    out_dir = root / out_dir
         feed_dir = out_dir / feed_id
         feed_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{feed_id}_{frame_index}_{int(now * 1000)}.jpg"

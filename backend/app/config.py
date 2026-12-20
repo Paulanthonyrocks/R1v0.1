@@ -279,6 +279,15 @@ def _resolve_paths(config: AppConfig) -> None:
         if val and not Path(val).is_absolute():
             setattr(config, attr, resolve_project_path(val, str(root_dir)))
 
+    # Hard-negative mining output_dir: config.yaml sets "data/hard_negatives"
+    # expecting <root>/backend/data/hard_negatives, but inference_worker used
+    # project_root_dir directly (landing in <root>/data/hard_negatives instead).
+    nm_cfg = getattr(config, "negative_mining", None)
+    if isinstance(nm_cfg, dict):
+        nm_dir = nm_cfg.get("output_dir")
+        if nm_dir and not Path(nm_dir).is_absolute():
+            nm_cfg["output_dir"] = resolve_project_path(nm_dir, str(root_dir))
+
     # Resolve sample feed paths in post_startup_processing
     post_startup = config.post_startup_processing
     if isinstance(post_startup, dict) and "sample_feeds" in post_startup:
