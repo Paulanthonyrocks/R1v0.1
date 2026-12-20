@@ -80,11 +80,14 @@ database:
   rollup_bucket_seconds: 900
   # Proactive rotation: the database writer swaps vehicle.db for a
   # VACUUM INTO copy every N minutes, before overlayfs corruption
-  # accumulates (Dec-19 run: three mid-run corruptions at ~27/~47/~66
-  # min). 0 disables. Corruption on /kaggle/working is a matter of
-  # WHEN, not IF -- rotating removes the failure class instead of
-  # healing it after the fact.
-  rotation_interval_minutes: 20
+  # accumulates. Dec-19 run: corruptions at ~27/~47/~66 min; Dec-20
+  # run: file lifetimes of 13-18 min -- a 20-min cycle missed both
+  # doomed files (by 2 and 7 min), while a 10-min cycle rotates the
+  # 02:22 file at 02:32, three minutes before it corrupted. 0
+  # disables. Corruption on /kaggle/working is a matter of WHEN, not
+  # IF -- rotating bounds the loss window per event instead of
+  # healing after the fact.
+  rotation_interval_minutes: 10
   schema:
     car_color: TEXT
     car_model: TEXT

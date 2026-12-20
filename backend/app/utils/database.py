@@ -59,8 +59,11 @@ def _parse_json_extra(raw: Any) -> Optional[Dict[str, Any]]:
 _CORRUPT_HINTS = ("not a database", "malformed", "disk image is corrupt")
 
 
-def _is_corruption_error(exc: BaseException) -> bool:
-    return isinstance(exc, sqlite3.DatabaseError) and any(
+def _is_corruption_error(exc: Optional[BaseException]) -> bool:
+    # None (no caller error -- e.g. the empty-DB self-heal path) is not a
+    # corruption error; widening the type keeps the definitive-signature
+    # check total without a call-site guard.
+    return exc is not None and isinstance(exc, sqlite3.DatabaseError) and any(
         h in str(exc).lower() for h in _CORRUPT_HINTS
     )
 
@@ -550,12 +553,20 @@ class DatabaseManager:
         self._journal_mode = mode
         return mode
 
-    def _recover_corrupt_db_and_connect(self):
+    def _recover_corrupt_db_and_connect(self, original_error=None):
         """Return a healthy connection after quarantine+recreate of a corrupt
         file. If another process already recreated a healthy file at the path,
         connect to it instead of quarantining the fresh file. Returns None on
         failure. Always DELETE mode: recovery only happens on mounts where WAL
-        is broken."""
+        is broken.
+
+        original_error is the caller's liveness-probe exception, if any.
+        FILE-LEVEL corruption signatures (_is_corruption_error) are NOT
+        second-guessed by a healthy re-probe: Dec-20 01:50 had the probe say
+        "database disk image is malformed", the re-probe say ok, and the file
+        get accepted -- only to be quarantined 10 minutes later, losing the
+        intervening writes. Ambiguous/transient errors (disk I/O, readonly)
+        keep the accept-on-healthy-re-probe behavior."""
         if not self.sqlite_db_path:
             return None
         path = Path(self.sqlite_db_path)
@@ -570,15 +581,15 @@ class DatabaseManager:
                 healthy = bool(qc and qc[0] == "ok")
             except sqlite3.Error:
                 healthy = False
-            if healthy:
+            if healthy and not _is_corruption_error(original_error):
                 # The caller's liveness probe just failed on this file, but
-                # the recovery re-probe says it is healthy. Do NOT quarantine
-                # silently: Dec-19 16:14 hit exactly this path (quick_check
+                # the recovery re-probe says it is healthy AND the caller's
+                # error is not a file-level corruption signature (transient
+                # mount error: disk I/O, readonly, ...). Keep the file. Log
+                # loudly: Dec-19 16:14 hit exactly this path (quick_check
                 # caught an invalid page, the re-probe passed, and the DB ran
                 # 19 more minutes on the partially corrupt file until it
-                # broke again at 16:33). Log it so the next run's log shows
-                # the file was accepted after a failed probe -- corruption
-                # that is transient or page-local may still progress.
+                # broke again at 16:33).
                 logger.warning(
                     f"SQLite DB {self.sqlite_db_path}: connect-time liveness "
                     "probe FAILED but the recovery re-probe reports healthy -- "
@@ -590,6 +601,20 @@ class DatabaseManager:
                 probe.execute("PRAGMA busy_timeout=10000;")
                 probe.execute("PRAGMA synchronous=FULL;")
                 return probe
+            if healthy:
+                # Definitive file-level corruption signature but a healthy
+                # re-probe: the two disagree, and the signature wins.
+                # Dec-20 01:50: probe said "database disk image is
+                # malformed", re-probe said ok, the file was accepted --
+                # quarantined 10 min later anyway, and the writes in
+                # between were lost. Quarantine without a second opinion.
+                logger.warning(
+                    f"SQLite DB {self.sqlite_db_path}: liveness probe "
+                    "reported file-level corruption "
+                    f"({original_error}); recovery re-probe says healthy but "
+                    "the re-probe is NOT trusted for definitive corruption "
+                    "signatures -- quarantining anyway."
+                )
             probe.close()
         except sqlite3.Error:
             pass
@@ -786,7 +811,10 @@ class DatabaseManager:
                             f"SQLite DB {self.sqlite_db_path} failed liveness probe ({e}); "
                             "quarantining and recreating a fresh database."
                         )
-                        conn = self._recover_corrupt_db_and_connect()
+                        # Pass the probe error so definitive file-level
+                        # corruption signatures are not second-guessed by
+                        # the recovery re-probe (Dec-20 01:50 finding).
+                        conn = self._recover_corrupt_db_and_connect(e)
                         if conn is None:
                             raise DatabaseError(f"DB corrupt and recovery failed: {e}") from e
                         return conn
