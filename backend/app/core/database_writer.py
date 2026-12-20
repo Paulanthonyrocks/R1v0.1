@@ -102,6 +102,18 @@ def database_writer_process(
         ((config.get("database", {}) or {}).get("rotation_interval_minutes", 0) or 0)
     ) * 60.0
     last_rotation = time.time()
+    # Boot marker: proves the knob was READ at startup (deploy-state claims
+    # need a boot line, not just a clean git tree -- the first rotation
+    # otherwise doesn't show up until the interval elapses).
+    if rotation_interval_seconds > 0:
+        logger.info(
+            f"Proactive DB rotation enabled: every {rotation_interval_seconds / 60.0:.0f} "
+            "min (database.rotation_interval_minutes)."
+        )
+    else:
+        logger.info(
+            "Proactive DB rotation disabled (database.rotation_interval_minutes <= 0)."
+        )
 
     def prune_worker():
         """Background thread to prune old data without blocking the main loop."""
