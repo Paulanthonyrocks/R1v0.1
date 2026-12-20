@@ -18,7 +18,7 @@ from tenacity import (
 )
 from contextlib import asynccontextmanager, contextmanager
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 # Removed pymongo top-level imports
@@ -153,20 +153,64 @@ class DatabaseManager:
 
         # Async SQLAlchemy setup (only if sqlite_db_path is valid)
         if self.sqlite_db_path:
-            # --- THIS IS THE FIX ---
-            # The "sqlite+aiosqlite" prefix tells SQLAlchemy to use the async aiosqlite driver.
-            self.async_engine = create_async_engine(
-                f"sqlite+aiosqlite:///{self.sqlite_db_path}"
-            )
-            # ---------------------
-
-            self.async_session_factory = sessionmaker(
-                self.async_engine, class_=AsyncSession, expire_on_commit=False
-            )
+            self._configure_sqlite_async_engine(Path(self.sqlite_db_path))
         else:
             logger.warning(
                 "SQLite path not configured. Async SQLAlchemy engine not created."
             )
+
+    @staticmethod
+    def _sync_mode_for_journal(mode: str) -> str:
+        """Choose crash-safe PRAGMA synchronous for the active journal mode.
+
+        In WAL mode NORMAL is safe against corruption (only risking the last
+        commit on power loss). In rollback-journal (DELETE) mode, NORMAL is NOT
+        crash-safe on write reordering / transient I/O errors (e.g. /kaggle
+        overlayfs); FULL ensures the rollback journal is synced before DB pages
+        are modified.
+        """
+        return "NORMAL" if (mode or "").lower() == "wal" else "FULL"
+
+    def _configure_sqlite_async_engine(self, path: Path) -> None:
+        """Create/recreate the async SQLAlchemy engine with matching pragmas.
+
+        Without a connect listener, aiosqlite connections bypass
+        _get_sqlite_connection()'s journal_mode, busy_timeout, and synchronous
+        settings and use SQLite defaults (5s timeout, uncoordinated journal
+        mode).
+        """
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{path}",
+            connect_args={"timeout": 10.0},
+        )
+        db_mgr = self
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _on_sqlite_connect(dbapi_conn, _connection_record):
+            mode = db_mgr._journal_mode or db_mgr._detect_journal_mode(path)
+            sync_mode = db_mgr._sync_mode_for_journal(mode)
+            cur = dbapi_conn.cursor()
+            try:
+                cur.execute(f"PRAGMA journal_mode={mode};")
+            except Exception:
+                if (mode or "").lower() == "wal":
+                    try:
+                        cur.execute("PRAGMA journal_mode=DELETE;")
+                        sync_mode = "FULL"
+                    except Exception:
+                        pass
+            try:
+                cur.execute("PRAGMA busy_timeout=10000;")
+                cur.execute(f"PRAGMA synchronous={sync_mode};")
+            except Exception:
+                pass
+            finally:
+                cur.close()
+
+        self.async_engine = engine
+        self.async_session_factory = sessionmaker(
+            self.async_engine, class_=AsyncSession, expire_on_commit=False
+        )
 
     @asynccontextmanager
     async def transaction(self):
@@ -513,7 +557,7 @@ class DatabaseManager:
             if healthy:
                 probe.row_factory = sqlite3.Row
                 probe.execute("PRAGMA busy_timeout=10000;")
-                probe.execute("PRAGMA synchronous=NORMAL;")
+                probe.execute("PRAGMA synchronous=FULL;")
                 return probe
             probe.close()
         except sqlite3.Error:
@@ -525,7 +569,7 @@ class DatabaseManager:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=DELETE;")
             conn.execute("PRAGMA busy_timeout=10000;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA synchronous=FULL;")
             conn.execute("SELECT name FROM sqlite_master LIMIT 1;").fetchone()
             return conn
         except sqlite3.Error:
@@ -553,12 +597,13 @@ class DatabaseManager:
                 try:
                     conn.execute(f"PRAGMA journal_mode={mode};")
                 except sqlite3.Error:
-                    if mode == "WAL":
+                    if (mode or "").lower() == "wal":
                         # Mount turned out not to serve WAL after all.
                         conn.execute("PRAGMA journal_mode=DELETE;")
+                        mode = "delete"
                 try:
                     conn.execute("PRAGMA busy_timeout=10000;")
-                    conn.execute("PRAGMA synchronous=NORMAL;")
+                    conn.execute(f"PRAGMA synchronous={self._sync_mode_for_journal(mode)};")
                 except sqlite3.Error:
                     pass
                 # Liveness probe: file header magic + schema read + quick_check
@@ -741,9 +786,9 @@ class DatabaseManager:
 
         Called when a connection liveness probe hits 'file is not a database' /
         'malformed'. Returns True when a fresh valid DB now exists at
-        sqlite_db_path. Deliberately skips the schema lock: the corrupt file
-        has been moved aside, so there is nothing left to race on, and every
-        process recovers the same way on its next connection.
+        sqlite_db_path. Coordinates recreation under the schema lock (and builds
+        on a PID-unique temp file before atomic os.replace) so concurrent
+        processes never observe a half-initialized or empty DB at the live path.
         """
         if not self.sqlite_db_path:
             return False
@@ -754,24 +799,72 @@ class DatabaseManager:
         path = Path(self.sqlite_db_path)
         if path.exists():
             return False  # quarantine failed; surface the original error
-        return self._create_fresh_schema_with_retry(path)
+        locked = self._try_acquire_schema_lock()
+        if not locked:
+            # Another process holds recovery; give it a brief window to finish
+            # replacing the file and accept it if healthy with tables.
+            for _ in range(10):
+                time.sleep(0.2)
+                if path.exists():
+                    try:
+                        probe = sqlite3.connect(str(path), timeout=5.0)
+                        try:
+                            n = probe.execute(
+                                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                            ).fetchone()[0]
+                            qc = probe.execute("PRAGMA quick_check(1);").fetchone()
+                        finally:
+                            probe.close()
+                        if n > 0 and qc is not None and qc[0] == "ok":
+                            self._configure_sqlite_async_engine(path)
+                            return True
+                    except sqlite3.Error:
+                        pass
+            return False
+        try:
+            # Re-check in case another process already finished recreating it.
+            if path.exists():
+                try:
+                    probe = sqlite3.connect(str(path), timeout=5.0)
+                    try:
+                        n = probe.execute(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                        ).fetchone()[0]
+                        qc = probe.execute("PRAGMA quick_check(1);").fetchone()
+                    finally:
+                        probe.close()
+                    if n > 0 and qc is not None and qc[0] == "ok":
+                        self._configure_sqlite_async_engine(path)
+                        return True
+                except sqlite3.Error:
+                    pass
+            return self._create_fresh_schema_with_retry(path)
+        finally:
+            self._release_schema_lock()
 
     def _create_fresh_schema_with_retry(self, path: Path) -> bool:
-        """Create the schema on a fresh (empty-path) file, with bounded
-        retries and a POST-STATE check.
+        """Create the schema on a fresh temp file and atomically replace ``path``.
 
-        A single CREATE attempt can hit a transient mount error
-        ("disk I/O error" on Kaggle's /kaggle/working, Dec-15 run) and leave
-        behind a VALID BUT EMPTY file: quick_check then says "ok", nothing
+        A single CREATE attempt directly at ``path`` can hit a transient mount
+        error ("disk I/O error" on Kaggle's /kaggle/working, Dec-15 run) and
+        leave behind a VALID BUT EMPTY file: quick_check then says "ok", nothing
         re-triggers recovery, and every write fails "no such table" for the
-        rest of the run. So retry the DDL on failure, delete the partial file
-        between attempts, and only report success when tables actually exist.
+        rest of the run. Building in a PID-unique sibling temp file, verifying
+        both ``n_tables > 0`` and ``quick_check == ok``, and then swapping in
+        with ``os.replace`` prevents concurrent processes from ever seeing a
+        partial or empty database at the live path.
         """
         for attempt in range(1, 4):
+            tmp_path = path.with_name(
+                f"{path.name}.recreating.{os.getpid()}.{time.time_ns()}"
+            )
             n_tables = 0
             try:
-                conn = sqlite3.connect(str(path), timeout=10.0)
+                conn = sqlite3.connect(str(tmp_path), timeout=10.0)
                 try:
+                    conn.execute("PRAGMA journal_mode=DELETE;")
+                    conn.execute("PRAGMA busy_timeout=10000;")
+                    conn.execute("PRAGMA synchronous=FULL;")
                     cursor = conn.cursor()
                     self._create_sqlite_tables(cursor)
                     self._migrate_sqlite_database(cursor)
@@ -779,25 +872,24 @@ class DatabaseManager:
                     n_tables = conn.execute(
                         "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
                     ).fetchone()[0]
+                    qc = conn.execute("PRAGMA quick_check(1);").fetchone()
+                    if qc is None or qc[0] != "ok":
+                        raise sqlite3.DatabaseError(
+                            f"recreated temp DB failed quick_check: {qc[0] if qc else 'none'}"
+                        )
                 finally:
                     conn.close()
                 if n_tables > 0:
-                    orm_engine = create_engine(f"sqlite:///{path}")
+                    orm_engine = create_engine(f"sqlite:///{tmp_path}")
                     try:
                         Base.metadata.create_all(orm_engine)
                     finally:
                         orm_engine.dispose()
+                    os.replace(str(tmp_path), str(path))
                     # Re-point this process's async engine at the new file so
                     # pooled connections stop writing into a stale inode.
                     try:
-                        self.async_engine = create_async_engine(
-                            f"sqlite+aiosqlite:///{path}"
-                        )
-                        self.async_session_factory = sessionmaker(
-                            self.async_engine,
-                            class_=AsyncSession,
-                            expire_on_commit=False,
-                        )
+                        self._configure_sqlite_async_engine(path)
                     except Exception as e:
                         logger.warning(
                             f"Could not recreate async engine after recovery: {e}"
@@ -809,7 +901,7 @@ class DatabaseManager:
                     )
                     return True
                 logger.error(
-                    f"Schema creation left an EMPTY db at {path} "
+                    f"Schema creation left an EMPTY db at {tmp_path} "
                     f"(attempt {attempt}/3); discarding and retrying."
                 )
             except Exception as e:
@@ -817,11 +909,12 @@ class DatabaseManager:
                     f"Mid-run corruption recovery attempt {attempt}/3 failed: {e}",
                     exc_info=True,
                 )
-            # Discard the partial file so the next attempt starts clean.
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            # Discard the partial temp file so the next attempt starts clean.
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                try:
+                    tmp_path.with_name(tmp_path.name + suffix).unlink()
+                except OSError:
+                    pass
             if attempt < 3:
                 time.sleep(0.5 * attempt)
         return False
