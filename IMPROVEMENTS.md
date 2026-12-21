@@ -1,8 +1,8 @@
 # R1v0.1 Improvement Backlog
 
 Living list. Checked = shipped + verified. Open = agreed, not yet done.
-Updated 2026-12-09 — reflects the Dec (12-07/08) code state; earlier entries
-re-verified against the current tree before crossing off.
+Updated 2026-12-21 — reflects the Dec-20 commits and Dec-21 corridor GeoJSON
+export; earlier entries re-verified against the current tree before crossing off.
 
 ## Done (live-proof outstanding where noted)
 
@@ -248,52 +248,61 @@ re-verified against the current tree before crossing off.
   probe over BOTH start dirs (repo root and backend/): evidence/roads/presets
   all land in `<root>/backend/data`, nothing doubles. Full per-file sweep vs
   baseline: still only the 3 intended flips, zero regressions.
+- [x] **Plate OCR quality SHIPPED (Dec-20, `407ee5e6`)**:
+  `app/services/plate_ocr.py` per-track bounded ring + confidence-weighted
+  character-level majority vote, acceptance gating (`new_conf >= current_conf`),
+  optional Real-ESRGAN upscale with honest bicubic+unsharp/CLAHE fallback, and
+  `vehicle_tracks.ocr_confidence` populated. Defaults preserve current behavior;
+  `ocr_engine.enabled` remains false on the 640x480 samples.
+- [x] **Honest 501 for `POST /routes/personalized` (Dec-20, `7778ccf1`)**:
+  replaces the live 500 while the routing service has no real road-network
+  implementation (`app/ml/route_optimizer.py:49` TODO).
+- [x] **Hard-negative sample path fix (Dec-20, `089d545c`)**: resolved through
+  `resolve_project_path` so samples land under `backend/data/hard_negatives`
+  instead of `<root>/data/hard_negatives` (completes `c20cd04c`).
+- [x] **DB hardening round 2 + proactive rotation (Dec-20, `ac78bc9c`,
+  `df08cd4a`, `58898b48`, `f8755cbb`)**: aiosqlite pragma parity,
+  `synchronous=FULL` on DELETE-journal mode, lock-coordinated quarantine and
+  temp-file `os.replace` recovery, `NullPool` async engine for inode
+  convergence, boot marker for rotation interval, proactive `VACUUM INTO`
+  rotation lowered `20 -> 10 min`, and definitive corruption signatures bypass
+  the healthy re-probe silent-accept. Needs live Kaggle run to verify.
+- [x] **Planning datamart tier + Corridor GeoJSON export SHIPPED (Dec-09 /
+  Dec-15 / Dec-21)**: `app/utils/rollups.py` + `metrics_rollups` table fed by
+  `rollup_expired_metrics` at prune time, `GET /api/v1/analytics/count-matrix`
+  (raw + rollup merge) and `/count-matrix.csv` (with per-class/lane columns).
+  Dec-21 adds `app/utils/corridor_geojson.py`,
+  `AdvancedAnalyticsService.get_corridor_geojson`, and
+  `GET /api/v1/analytics/corridors.geojson`: RFC 7946 `[lng, lat]` LineString
+  corridors joined with sample-weighted count-matrix metrics and VRU conflicts;
+  unplaced feeds remain visible as Point features (when coordinated) and are
+  listed in `metadata.unplaced_feeds`. 5 stdlib unit tests green + `py_compile`
+  clean (`backend/tests/test_corridor_geojson.py`, local).
 
 ## Open — in ROI order
 
-1. DB-corruption root cause still UNKNOWN (local-verifiable hardening is in, see
-   Done Dec-15 second entry): the Dec-15 run's vehicle.db corrupted mid-run with
-   "On tree page 123797 cell 0: invalid page number 128196". On the Kaggle box,
-   run `sqlite3 data/vehicle.db.corrupt-* ".recover"` on the quarantined file and
-   compare page counts vs the fresh DB before the next run — the file itself is
-   the only evidence left (ephemeral disk; not reproducible on this box).
-2. Live 500 on `POST /routes/personalized`: `get_personalized_route` is called
-   by the router but does not exist on PersonalizedRoutingService — blocked on
-   the route_optimizer stub (open item 6), not a one-liner.
-3. Perception-quality follow-ups still unbuilt (from suggestions.md, no new models
-   needed): (a) super-resolution preprocessing before OCR plate crops (Real-ESRGAN
-   distilled); (b) multi-frame plate aggregation — accumulate the best N sharpest
-   crops per track, OCR all, majority-vote characters; (c) confidence-gated plate
-   writes (only overwrite plate text above a threshold). ~2x OCR accuracy on real
-   footage; blocked in practice on legible plates (ocr_engine.enabled stays false on
-   the 640x480 samples — see item 5).
-4. Model improvement loop (hard negative mining): sample frames whose detection
-   confidence sits in the low/high band for later human review + fine-tune. The
-   dets_raw/dets_after_roi/dets_postproc funnel counters already ride feed_metrics,
-   so the DB sample source exists; the sampler itself is unbuilt.
-5. Parked correctly, revisit with new inputs: OCR/Gemini flip (needs legible plates
-   or a plate recognizer), anomaly model, file_watcher, TimescaleDB/Mongo,
-   multi_scale enable (false until throughput-cost measured live).
-6. Providers to wire (project-scale, not tasks): real signal controller URL, road
-   network for optimize (`app/ml/route_optimizer.py:49` TODO — still returns a stub),
-   event/weather api_urls. Until then: 501/[]/skipped honesty holds.
-7. Live-proof outstanding: headway per-lane distributions (first run with
-   `headway.enabled: true` decides whether gap_threshold_px=40 needs re-tuning);
-   turning-movement ratios on the sample loops (min_chord_px 25 + through_max_deg
-   30 pick the classifiers' tolerance — the loop replays may skew);
-   ReID warm-start authority (DB-first vs pickle) observed end-to-end after a restart.
-8. Planning datamart tier (capability review Tier 2) — rollups + export SHIPPED
-   (Dec-09): `app/utils/rollups.py` pure shaping + `metrics_rollups` table fed by
-   `rollup_expired_metrics`, which now runs at the TOP of every prune cycle so
-   expiring rows are aggregated into 15-min buckets BEFORE the delete (feed_metrics
-   was also never in the prune targets before — it grew unbounded; now added).
-   Read side `GET /api/v1/analytics/count-matrix` merges rollups (old) + raw
-   feed_metrics (recent) with no double counting, plus `/api/v1/analytics/count-matrix.csv`
-   planner-native CSV. 13 unit tests green; DB write+read tiers proven end-to-end on
-   real SQLite (a scratch probe caught a real column bug: the rollup query read
-   `last_seen` but the movements table column is `timestamp` — fixed).
-   Still open: corridor GeoJSON export (needs the road
-   registry join) — the per-class/lane CSV columns SHIPPED Dec-15 (see Done).
+1. DB-corruption root cause still UNKNOWN (Dec-20 hardening is in, see Done):
+   on the Kaggle box, run `sqlite3 data/vehicle.db.corrupt-* ".recover"` on the
+   quarantined file and compare page counts vs the fresh DB before the next
+   run (ephemeral disk; not reproducible locally). Also confirm the Dec-20
+   proactive `VACUUM INTO` 10-min rotation boot line and recovery behavior on
+   the next live run (pull + restart).
+2. Providers to wire (project-scale, not tasks): real signal controller URL,
+   road network for optimize (`app/ml/route_optimizer.py:49` TODO — still
+   returns a stub, which also keeps `POST /routes/personalized` at 501), and
+   event/weather `api_urls`. Until then: 501/[]/skipped honesty holds.
+3. Live-proof outstanding: headway per-lane distributions (first run with
+   `headway.enabled: true` decides whether `gap_threshold_px=40` needs
+   re-tuning); turning-movement ratios on the sample loops (`min_chord_px=25` +
+   `through_max_deg=30` pick the classifiers' tolerance — the loop replays may
+   skew); ReID warm-start authority (DB-first vs pickle) observed end-to-end
+   after a restart; and full `pytest` / live runtime verification of the
+   Dec-04 architectural fixes (`ARCHITECTURE.md`).
+4. Parked correctly, revisit with new inputs: OCR/Gemini flip
+   (`ocr_engine.enabled` stays false until legible plates or a plate
+   recognizer are available), anomaly model, `file_watcher`, TimescaleDB/Mongo,
+   `multi_scale` enable (false until throughput-cost measured live), and
+   `adaptive_streaming` `small_bg` producer (unwired).
 
 ## Standing deploy recipe (Kaggle)
 git pull + RESTART backend (pull alone does not deploy). Hosting rebuild for frontend changes.

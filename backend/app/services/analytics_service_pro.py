@@ -24,7 +24,9 @@ class AdvancedAnalyticsService:
     def set_road_service(self, road_service):
         self._road_service = road_service
 
-    def _feed_geo_snaps(self) -> Dict[str, Optional[Dict[str, Any]]]:
+    def _feed_geo_snaps(
+        self, max_distance_m: float = 150.0
+    ) -> Dict[str, Optional[Dict[str, Any]]]:
         """{feed_id: describe_snap(...)} for every placed feed (sync, cheap:
         one snap per feed, not per track)."""
         out: Dict[str, Optional[Dict[str, Any]]] = {}
@@ -38,10 +40,60 @@ class AdvancedAnalyticsService:
                 out[fid] = self._road_service.describe_snap(
                     float(cfg.latitude), float(cfg.longitude),
                     road_id=getattr(cfg, "road_id", None),
+                    max_distance_m=max_distance_m,
                 )
             except Exception:
                 out[fid] = None
         return out
+
+    def _feed_coords(self) -> Dict[str, tuple]:
+        """{feed_id: (lat, lng)} for feeds with configured coordinates."""
+        out: Dict[str, tuple] = {}
+        if not self._feed_manager:
+            return out
+        for fid, entry in (self._feed_manager.process_registry or {}).items():
+            cfg = entry.get("config_info") if isinstance(entry, dict) else None
+            if cfg is None:
+                continue
+            lat = getattr(cfg, "latitude", None)
+            lng = getattr(cfg, "longitude", None)
+            if lat is not None and lng is not None:
+                try:
+                    out[fid] = (float(lat), float(lng))
+                except (TypeError, ValueError):
+                    continue
+        return out
+
+    async def get_corridor_geojson(
+        self,
+        db,
+        hours: int = 24,
+        bucket_minutes: int = 15,
+        max_distance_m: float = 150.0,
+    ) -> Dict[str, Any]:
+        """RFC 7946 GeoJSON FeatureCollection joining planning count-matrix
+        metrics and VRU conflict totals onto the registered road corridors."""
+        from app.utils.corridor_geojson import build_corridor_geojson
+
+        roads = await self._road_service.list_roads() if self._road_service else []
+        matrix = await asyncio.to_thread(db.get_count_matrix, None, hours, bucket_minutes)
+        vru_summary: Dict[str, Any] = {}
+        try:
+            vru_summary = await asyncio.to_thread(db.get_vru_conflict_summary, None, hours)
+        except Exception as e:
+            logger.warning(f"Corridor GeoJSON VRU join skipped: {e}")
+
+        snaps = self._feed_geo_snaps(max_distance_m=max_distance_m)
+        coords = self._feed_coords()
+        return build_corridor_geojson(
+            roads=roads,
+            matrix_buckets=matrix.get("buckets") or [],
+            feed_geo=snaps,
+            feed_coords=coords,
+            vru_by_feed=vru_summary.get("by_feed") or {},
+            hours=hours,
+            bucket_minutes=bucket_minutes,
+        )
 
     def get_vru_conflict_network(self, db, hours: int = 24,
                                  bucket_m: float = 100.0) -> Dict[str, Any]:

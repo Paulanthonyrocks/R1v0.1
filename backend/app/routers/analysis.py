@@ -641,6 +641,54 @@ async def export_count_matrix_csv(
 
 
 @router.get(
+    "/corridors.geojson",
+    summary="Corridor GeoJSON export (road registry + count matrix + VRU conflicts)",
+    description=(
+        "RFC 7946 GeoJSON FeatureCollection joining the registered road "
+        "corridors with aggregated count-matrix metrics (metrics_rollups + "
+        "feed_metrics merge) and VRU near-miss conflict totals. Unplaced feeds "
+        "are kept visible as Point features (when coordinated) and listed in "
+        "metadata.unplaced_feeds."
+    ),
+)
+async def export_corridors_geojson(
+    hours: int = Query(24, ge=1, le=720),
+    bucket_minutes: int = Query(15, ge=1, le=60),
+    max_distance_m: float = Query(150.0, gt=0, le=5000),
+    aas: AdvancedAnalyticsService = Depends(get_advanced_analytics_service),
+    db: DatabaseManager = Depends(get_db_manager),
+):
+    import json
+    from fastapi.responses import Response
+
+    try:
+        fc = await aas.get_corridor_geojson(db, hours, bucket_minutes, max_distance_m)
+    except Exception as e:
+        logger.warning(f"Corridor GeoJSON export failed: {e}")
+        fc = {
+            "type": "FeatureCollection",
+            "features": [],
+            "metadata": {
+                "hours": int(hours),
+                "bucket_minutes": int(bucket_minutes),
+                "road_count": 0,
+                "placed_feed_count": 0,
+                "unplaced_feeds": [],
+                "movement_totals": {},
+                "provenance": {
+                    "format": "RFC 7946 GeoJSON ([longitude, latitude])",
+                    "confidence": f"unavailable: {e}",
+                },
+            },
+        }
+    return Response(
+        content=json.dumps(fc),
+        media_type="application/geo+json",
+        headers={"Content-Disposition": "attachment; filename=corridors.geojson"},
+    )
+
+
+@router.get(
     "/safety/vru",
     summary="VRU near-miss conflict summary (Vision-Zero tier)",
     description=(
