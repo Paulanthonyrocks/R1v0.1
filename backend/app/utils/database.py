@@ -2587,7 +2587,9 @@ class DatabaseManager:
         try:
             import numpy as np
             if isinstance(embeddings, np.ndarray):
-                emb_bytes = embeddings.tobytes()
+                # Always persist float32: readers decode with np.frombuffer
+                # float32, so raw fp16 bytes would look like half-sized dims.
+                emb_bytes = embeddings.astype(np.float32, copy=False).tobytes()
             elif isinstance(embeddings, (list, tuple)):
                 emb_bytes = np.array(embeddings, dtype=np.float32).tobytes()
             else:

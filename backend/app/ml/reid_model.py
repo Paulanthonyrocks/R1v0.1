@@ -171,7 +171,11 @@ class ReIDEmbedder:
             # L2 Normalize
             embedding = torch.nn.functional.normalize(embedding, p=2, dim=1)
 
-            return embedding.cpu().numpy()[0]
+            # Always hand back float32. Under CUDA autocast the backbone output
+            # is float16, and callers serialize raw bytes then read them back as
+            # float32 -- fp16 bytes read as fp32 halve the apparent dim
+            # (128 -> 64), which tripped every ReID dim guard on GPU runs.
+            return embedding.float().cpu().numpy()[0]
         except Exception as e:
             logger.error(f"ReID embedding failed: {e}")
             return None
@@ -227,7 +231,10 @@ class ReIDEmbedder:
 
             # L2 Normalize
             embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=1)
-            embeddings_np = embeddings.cpu().numpy()
+            # See get_embedding: cast to float32 so autocast fp16 output never
+            # reaches byte-serialized stores (Redis/DB) where it is read as
+            # float32 and looks like a half-sized embedding.
+            embeddings_np = embeddings.float().cpu().numpy()
 
             # Map back to original indices
             for i, idx in enumerate(indices):

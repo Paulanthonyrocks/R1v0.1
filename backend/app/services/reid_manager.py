@@ -228,9 +228,9 @@ class GlobalReIDManager:
                     emb_bytes = idt["embeddings"]
                     if not emb_bytes: continue
 
-                    embedding = self._normalize(np.frombuffer(emb_bytes, dtype=np.float32))
-                    # Skip embeddings with mismatched dimension (old 64-dim vs new 128-dim)
-                    if embedding.shape[0] != 128:
+                    embedding = self._deserialize_embedding(emb_bytes)
+                    # Skip embeddings with mismatched dimension (old embedder)
+                    if embedding is None:
                         continue
                     loaded_ids.append(gid)
                     loaded_embs.append(embedding)
@@ -287,8 +287,36 @@ class GlobalReIDManager:
             logger.error(f"Failed to load ReID state from pickle: {e}")
 
     def _normalize(self, vector: np.ndarray) -> np.ndarray:
+        # Canonicalize dtype: all gallery math and byte serialization assume
+        # float32 (see ReIDEmbedder's autocast note).
+        vector = np.asarray(vector, dtype=np.float32)
         norm = np.linalg.norm(vector)
         return vector / norm if norm > 1e-6 else vector
+
+    def _deserialize_embedding(self, emb_bytes: bytes) -> Optional[np.ndarray]:
+        """Decode a stored embedding according to the configured dim.
+
+        Older GPU runs wrote float16 embeddings raw (128 fp16 = 256 bytes, which
+        np.frombuffer(float32) misreads as 64 dims). Accept both: if the byte
+        length matches embedding_dim as float16, decode it as such; otherwise
+        decode float32 and let the dim guards reject genuine stale entries.
+        Returns a normalized float32 vector, or None if unreadable/wrong dim.
+        """
+        if not emb_bytes:
+            return None
+        n = len(emb_bytes)
+        try:
+            if n == self.embedding_dim * 4:
+                vec = np.frombuffer(emb_bytes, dtype=np.float32)
+            elif n == self.embedding_dim * 2:
+                vec = np.frombuffer(emb_bytes, dtype=np.float16)
+            else:
+                vec = np.frombuffer(emb_bytes, dtype=np.float32)
+        except Exception:
+            return None
+        if vec.shape[0] != self.embedding_dim:
+            return None
+        return self._normalize(vec.astype(np.float32, copy=False))
 
     def get_global_id(self, feed_id: str, local_id: str) -> Optional[str]:
         with self._lock:
@@ -360,7 +388,7 @@ class GlobalReIDManager:
         return None
 
     def match_or_register(self, feed_id: str, local_id: str, embedding: np.ndarray, metadata: dict, confidence: Optional[float] = None) -> str:
-        embedding = self._normalize(embedding)
+        embedding = self._normalize(np.asarray(embedding, dtype=np.float32))
         now = time.time()
         self._ensure_warm_started()
 
@@ -539,7 +567,7 @@ class GlobalReIDManager:
                 try:
                     # If Redis was unavailable during ID generation, skip the push
                     if not new_reg or getattr(self, '_last_redis_status', True):
-                        emb_bytes = sync_emb.tobytes()
+                        emb_bytes = sync_emb.astype(np.float32, copy=False).tobytes()
                         self.redis.set(f"reid:emb:{global_id}", emb_bytes, ex=self.ttl_seconds)
                         if not new_reg:
                             self.redis.publish("reid:update_identity", f"{global_id}|{emb_bytes.hex()}")
@@ -620,7 +648,13 @@ class GlobalReIDManager:
 
     def _update_single_id_from_redis(self, gid: str, emb_bytes: bytes):
         if not self.redis or not gid: return
-        embedding = self._normalize(np.frombuffer(emb_bytes, dtype=np.float32))
+        embedding = self._deserialize_embedding(emb_bytes)
+        if embedding is None:
+            logger.warning(
+                f"Skipping ReID update for {gid}: stored embedding does not match "
+                f"gallery dim {self.embedding_dim}"
+            )
+            return
         with self._lock:
             if gid in self.gallery_ids:
                 idx = self.gallery_ids.index(gid)
@@ -676,7 +710,13 @@ class GlobalReIDManager:
             if not meta: return
             emb_bytes = self.redis.get(f"reid:emb:{gid}")
             if not emb_bytes: return
-            embedding = self._normalize(np.frombuffer(emb_bytes, dtype=np.float32))
+            embedding = self._deserialize_embedding(emb_bytes)
+            if embedding is None:
+                logger.warning(
+                    f"Skipping Redis sync for {gid}: embedding dim does not match "
+                    f"gallery dim {self.embedding_dim}"
+                )
+                return
             with self._lock:
                 if gid not in self.gallery_ids:
                     # Dim guard: skip Redis entries whose embedding dim doesn't
@@ -751,9 +791,9 @@ class GlobalReIDManager:
                 if not meta or not emb_bytes:
                     continue
                 try:
-                    embedding = self._normalize(np.frombuffer(emb_bytes, dtype=np.float32))
-                    # Filter mismatched dimensions (old 64-dim vs new 128-dim embedder)
-                    if embedding.shape[0] != 128:
+                    embedding = self._deserialize_embedding(emb_bytes)
+                    # Filter mismatched dimensions (stale embedder output)
+                    if embedding is None:
                         continue
                 except Exception:
                     continue
