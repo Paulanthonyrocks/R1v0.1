@@ -624,6 +624,17 @@ class GlobalReIDManager:
         with self._lock:
             if gid in self.gallery_ids:
                 idx = self.gallery_ids.index(gid)
+                # Dim guard: a stale 64-dim gallery entry vs a 128-dim update
+                # (or vice versa) would broadcast-fail on assignment. Skip
+                # mismatched updates; the identity re-registers cleanly on the
+                # next match_or_register cycle.
+                if embedding.shape[0] != self.gallery_matrix.shape[1]:
+                    logger.warning(
+                        f"Skipping ReID update for {gid}: embedding dim "
+                        f"{embedding.shape[0]} != gallery dim "
+                        f"{self.gallery_matrix.shape[1]}"
+                    )
+                    return
                 self.gallery_matrix[idx] = embedding
                 logger.debug(f"Synced Updated ReID: {gid}")
 
