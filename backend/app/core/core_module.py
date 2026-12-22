@@ -347,6 +347,14 @@ class CoreModule:
                 )
             except Exception:
                 self._motion_est = None
+        # Camera-motion cadence: run the sparse optical-flow estimate only
+        # every Nth frame; on off-frames motion stays None and track
+        # velocities are left untouched. Pole-shake feeds can burn ~10-15 ms
+        # per frame on goodFeaturesToTrack + PyrLK even when the camera is
+        # static, so a stride of 2-4 is the single biggest track_post win
+        # after reid_assoc. Default 1 = every frame (no behaviour change).
+        self._cm_stride = max(1, int(self._cm_cfg.get("compensation_frame_stride", 1) or 1))
+        self._cm_frame_counter = 0
 
         # Session Metrics
         # 300 frames is NOT 5 minutes: the deque holds the most recent 300
@@ -905,7 +913,11 @@ class CoreModule:
         # copy — the track dicts are the tracker's own, so this persists).
         if self._motion_est is not None and adjust_velocity is not None:
             _t_motion = time.perf_counter()
-            _motion = self._motion_est.update(frame)
+            self._cm_frame_counter += 1
+            if self._cm_stride <= 1 or self._cm_frame_counter % self._cm_stride == 0:
+                _motion = self._motion_est.update(frame)
+            else:
+                _motion = None
             _sub["motion_comp"] += time.perf_counter() - _t_motion
             if _motion is not None:
                 for _tr in vehicle_data.values():

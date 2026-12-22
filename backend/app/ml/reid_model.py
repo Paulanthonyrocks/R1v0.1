@@ -158,8 +158,15 @@ class ReIDEmbedder:
                 input_tensor = self.transform(image).unsqueeze(0).to(self.device)
                 input_tensor = self._normalize_batch(input_tensor)
 
-            # Forward pass
-            embedding = self.backbone(input_tensor)
+            # Forward pass — fp16 on CUDA (T4 Tensor Cores), fp32 elsewhere.
+            # Restored (was dropped in Sep-23 commit 59a96bf with no reason
+            # recorded): autocast is a pure speedup on T4 and the backbone is
+            # already in eval() with no training-state sensitivity.
+            if self.device.startswith("cuda"):
+                with torch.autocast(self.device, dtype=torch.float16):
+                    embedding = self.backbone(input_tensor)
+            else:
+                embedding = self.backbone(input_tensor)
 
             # L2 Normalize
             embedding = torch.nn.functional.normalize(embedding, p=2, dim=1)
@@ -209,8 +216,14 @@ class ReIDEmbedder:
                     [self.transform(img) for img in valid_images]
                 ).to(self.device)
 
-            # Forward pass
-            embeddings = self.backbone(input_tensor)
+            # Forward pass — fp16 on CUDA (T4 Tensor Cores), fp32 elsewhere.
+            # Restored (was dropped in Sep-23 commit 59a96bf): autocast is a
+            # pure speedup on T4; backbone is in eval() so no state issues.
+            if self.device.startswith("cuda"):
+                with torch.autocast(self.device, dtype=torch.float16):
+                    embeddings = self.backbone(input_tensor)
+            else:
+                embeddings = self.backbone(input_tensor)
 
             # L2 Normalize
             embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=1)

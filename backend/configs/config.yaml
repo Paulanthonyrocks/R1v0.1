@@ -1146,6 +1146,7 @@ multi_scale:
 # speeds (motion_comp.py). cv2 imported lazily; no-op when unavailable.
 camera_motion:
   compensation_enabled: true
+  compensation_frame_stride: 1
   min_motion_px_per_frame: 0.5
   max_feature_points: 200
 speed_limit: 60
