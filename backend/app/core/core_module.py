@@ -744,12 +744,18 @@ class CoreModule:
         # ~21ms at 72 tracks -- most of the cost lives in this function AFTER
         # the tracker call (per-track finalize, feed metrics, OCR drain, DB
         # write). Attribute it so the next run points at the real line.
+        # Dec-22: worker-level track_post still exceeded the sum of these
+        # sub-stages by ~15-19 ms/frame (Dec-21 run: W0 45-50 vs ~31 feed-avg,
+        # W1 37 vs ~20). The unmeasured blocks -- temporal fusion, the
+        # camera-motion optical-flow estimate, and the post-tracker gallery
+        # refresh -- now carry their own keys so the next run closes the gap.
         # Walls are cheap (perf_counter) and only summed, never shipped.
         _t0 = time.perf_counter()
         _sub = getattr(self, "_detect_stage_totals", None)
         if _sub is None:
             _sub = {"tracker_update": 0.0, "finalize": 0.0, "metrics_ocr_db": 0.0,
-                    "reid_assoc": 0.0, "_frames": 0}
+                    "reid_assoc": 0.0, "reid_fusion": 0.0, "reid_embed": 0.0,
+                    "motion_comp": 0.0, "reid_gallery": 0.0, "_frames": 0}
             self._detect_stage_totals = _sub
         _sub["_frames"] += 1
         _t_tracker = None
@@ -791,6 +797,7 @@ class CoreModule:
         # last window_frames before association; high-confidence detections
         # pass through untouched, unsupported low-confidence ones drop.
         if fuse_detections is not None and self._tf_cfg.get("enabled", True):
+            _t_fusion = time.perf_counter()
             detections, self._tf_history, _tf_stats = fuse_detections(
                 detections, self._tf_history,
                 iou_thresh=float(self._tf_cfg.get("iou_threshold", 0.5)),
@@ -798,6 +805,7 @@ class CoreModule:
                 min_support=int(self._tf_cfg.get("min_support", 2)),
                 high_conf=float(self._tf_cfg.get("high_conf_pass_through", 0.6)),
             )
+            _sub["reid_fusion"] += time.perf_counter() - _t_fusion
             if _tf_stats["dropped"]:
                 logger.debug(f"[{self.feed_id}] temporal-fusion kept {_tf_stats['kept']}/{_tf_stats['in']} (dropped {_tf_stats['dropped']} unsupported)")
 
@@ -867,6 +875,7 @@ class CoreModule:
 
             det_embs: Dict[int, Any] = {}
             if crops:
+                _t_emb = time.perf_counter()
                 try:
                     embs = self.reid_embedder.get_batch_embeddings(crops)
                     for di, emb in zip(crop_det_idx, embs):
@@ -874,6 +883,7 @@ class CoreModule:
                             det_embs[di] = emb
                 except Exception as e:
                     logger.warning(f"[{self.feed_id}] Detection embedding failed: {e}")
+                _sub["reid_embed"] += time.perf_counter() - _t_emb
 
             dets_for_tracker = [(d[0], d[1], d[2], det_embs.get(di)) for di, d in enumerate(detections)]
         else:
@@ -894,7 +904,9 @@ class CoreModule:
         # frame motion from every track's velocity (vehicle_data is a SHALLOW
         # copy — the track dicts are the tracker's own, so this persists).
         if self._motion_est is not None and adjust_velocity is not None:
+            _t_motion = time.perf_counter()
             _motion = self._motion_est.update(frame)
+            _sub["motion_comp"] += time.perf_counter() - _t_motion
             if _motion is not None:
                 for _tr in vehicle_data.values():
                     if not isinstance(_tr, dict):
@@ -1096,6 +1108,7 @@ class CoreModule:
         # own key, reid_gallery_frame_stride -- independent of
         # reid_assoc_frame_stride, which only gates the pre-tracker
         # association embeddings in step 3.
+        _t_gallery = time.perf_counter()
         for tid, track in vehicle_data.items():
             track["prev_status"] = current_statuses.get(tid, "unknown")
         _gallery_stride = int(_track_cfg.get("reid_gallery_frame_stride", 1) or 1)
@@ -1129,6 +1142,7 @@ class CoreModule:
                         vehicle_data[tid]["last_reid_update"] = frame_index
                         # Fresh speed now exists (step 5 ran): record it.
                         vehicle_data[tid]["last_reid_speed"] = vehicle_data[tid].get("speed", 0.0)
+        _sub["reid_gallery"] += time.perf_counter() - _t_gallery
 
         # Drain OCR and persist individual vehicle observations
         _t_tail = time.perf_counter()
