@@ -26,6 +26,11 @@ class GlobalReIDManager:
         self.max_gallery_size = self.reid_cfg.get("max_gallery_size", 1000)
         self.ttl_seconds = self.reid_cfg.get("ttl_seconds", 3600)
         self.persistence_path = self.reid_cfg.get("persistence_path", "backend/data/reid_gallery.pkl")
+        # Embedding dimension the gallery was built with. Loaded gallery state
+        # (pickle / Redis) from an older embedder can have a different dim --
+        # every vstack path guards against mixing dims, and match_or_register
+        # self-heals by resetting the gallery on mismatch.
+        self.embedding_dim = int(self.reid_cfg.get("embedding_dim", 128))
         # Single-owner persistence: only coordinator/owner process saves pickle on cleanup.
         # Subprocess inference workers query Redis/DB and skip periodic disk churn.
         self.is_owner = self.reid_cfg.get("is_owner", False)
@@ -257,6 +262,26 @@ class GlobalReIDManager:
                     self.local_to_global = state.get("local_to_global", {})
                     self.gallery_ids = state.get("gallery_ids", [])
                     self.gallery_matrix = state.get("gallery_matrix")
+                    # Dim guard: a pickle from an older embedder (e.g. 64-dim
+                    # vs the current 128-dim) would corrupt every subsequent
+                    # dot product / vstack. Discard the gallery if its
+                    # dimension doesn't match the configured embedding_dim.
+                    if self.gallery_matrix is not None:
+                        try:
+                            self.gallery_matrix = np.asarray(self.gallery_matrix, dtype=np.float32)
+                            if (self.gallery_matrix.ndim != 2
+                                    or self.gallery_matrix.shape[1] != self.embedding_dim
+                                    or len(self.gallery_ids) != self.gallery_matrix.shape[0]):
+                                logger.warning(
+                                    f"Discarding stale pickle ReID gallery: "
+                                    f"matrix {self.gallery_matrix.shape} vs expected "
+                                    f"(N, {self.embedding_dim}), ids={len(self.gallery_ids)}"
+                                )
+                                self.gallery_matrix = None
+                                self.gallery_ids = []
+                        except Exception:
+                            self.gallery_matrix = None
+                            self.gallery_ids = []
             logger.info(f"ReID state loaded from Pickle. Total IDs: {len(self.gallery_ids)}")
         except Exception as e:
             logger.error(f"Failed to load ReID state from pickle: {e}")
@@ -477,6 +502,21 @@ class GlobalReIDManager:
                 # Update Local State
                 if self.gallery_matrix is None:
                     self.gallery_matrix = embedding.reshape(1, -1)
+                elif embedding.shape[0] != self.gallery_matrix.shape[1]:
+                    # Dimension mismatch: the gallery was built with a different
+                    # embedding_dim (e.g. a stale 64-dim pickle/Redis gallery vs
+                    # the current 128-dim embedder). The old gallery is
+                    # incompatible -- reset it so the new embedding establishes
+                    # the dimension and the feed self-heals instead of crashing
+                    # on vstack. This is the guard the search path (line ~444)
+                    # already had; registration was missing it.
+                    logger.warning(
+                        f"ReID gallery dimension mismatch: gallery dim "
+                        f"{self.gallery_matrix.shape[1]} != embedding dim "
+                        f"{embedding.shape[0]}. Resetting gallery."
+                    )
+                    self.gallery_matrix = embedding.reshape(1, -1)
+                    self.gallery_ids = []
                 else:
                     self.gallery_matrix = np.vstack([self.gallery_matrix, embedding])
                 
@@ -628,6 +668,18 @@ class GlobalReIDManager:
             embedding = self._normalize(np.frombuffer(emb_bytes, dtype=np.float32))
             with self._lock:
                 if gid not in self.gallery_ids:
+                    # Dim guard: skip Redis entries whose embedding dim doesn't
+                    # match the gallery matrix (stale 64-dim entry vs the
+                    # current 128-dim gallery). Crashing here would take down
+                    # the pub/sub listener for every mismatched id.
+                    if (self.gallery_matrix is not None
+                            and embedding.shape[0] != self.gallery_matrix.shape[1]):
+                        logger.warning(
+                            f"Skipping Redis sync for {gid}: embedding dim "
+                            f"{embedding.shape[0]} != gallery dim "
+                            f"{self.gallery_matrix.shape[1]}"
+                        )
+                        return
                     self.gallery_ids.append(gid)
                     if self.gallery_matrix is None:
                         self.gallery_matrix = embedding.reshape(1, -1)
@@ -703,6 +755,18 @@ class GlobalReIDManager:
                 new_rows = []
                 for gid, embedding, meta in fetched:
                     if gid in known:
+                        continue
+                    # Dim guard: skip Redis entries whose embedding dim doesn't
+                    # match the gallery matrix (stale 64-dim gallery vs the
+                    # current 128-dim embedder). Crashing here on vstack would
+                    # take down the full sync for every mismatched id.
+                    if (self.gallery_matrix is not None
+                            and embedding.shape[0] != self.gallery_matrix.shape[1]):
+                        logger.warning(
+                            f"Skipping Redis batch sync for {gid}: embedding dim "
+                            f"{embedding.shape[0]} != gallery dim "
+                            f"{self.gallery_matrix.shape[1]}"
+                        )
                         continue
                     known.add(gid)
                     self.gallery_ids.append(gid)
