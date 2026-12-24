@@ -99,6 +99,7 @@ async def get_alerts(
 @router.delete(
     "/{alert_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
     summary="Delete an Alert",
     description="Deletes a specific alert by its ID.",
 )

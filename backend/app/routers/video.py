@@ -38,6 +38,13 @@ class StartRecordingRequest(BaseModel):
         return name
 
 
+class RecordingResponse(BaseModel):
+    """Result of a start/stop recording command."""
+
+    message: str
+    output_path: Optional[str] = None
+
+
 class ProcessedVideoResponse(BaseModel):
     id: int
     stream_id: str
@@ -63,7 +70,7 @@ def convert_datetime_to_iso(obj):
         return obj
 
 
-@router.get("/stream/{stream_id:path}")
+@router.get("/stream/{stream_id:path}", response_model=None)
 async def stream_video(stream_id: str):
     """
     DEPRECATED. Live frames are delivered via the WebSocket VIDEO_FRAME
@@ -79,7 +86,7 @@ async def stream_video(stream_id: str):
     )
 
 
-@router.post("/record/start")
+@router.post("/record/start", response_model=RecordingResponse)
 async def start_video_recording(
     request: StartRecordingRequest,
     video_manager: VideoManager = Depends(get_video_manager),
@@ -121,7 +128,7 @@ async def start_video_recording(
     )
 
 
-@router.post("/record/stop")
+@router.post("/record/stop", response_model=RecordingResponse)
 async def stop_video_recording(
     stream_id: str, video_manager: VideoManager = Depends(get_video_manager),
     feed_manager=Depends(get_feed_manager),
@@ -171,7 +178,7 @@ async def get_processed_videos_metadata(
     return videos
 
 
-@router.get("/processed-videos/{video_id}/download")
+@router.get("/processed-videos/{video_id}/download", response_model=None)
 async def download_processed_video(
     video_id: int,
     db_manager=Depends(get_database_manager),

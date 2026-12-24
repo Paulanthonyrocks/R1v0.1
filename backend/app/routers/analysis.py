@@ -23,6 +23,20 @@ from app.models.analysis import (
  IncidentPredictionRequest,
  LocationPredictionRequest,
  PredictionResponse,
+ ODMatrixResponse,
+ HeatmapRoadPoint,
+ MovementSummaryResponse,
+ CountMatrixResponse,
+ VRUConflictSummaryResponse,
+ VRUNetworkResponse,
+ NegativeSample,
+ EmissionsResponse,
+ TrackSummaryRow,
+ VehicleJourney,
+ SafetyEventStatsResponse,
+ FeedHealthRow,
+ WeatherObservationRow,
+ IncidentLifecycleResponse,
 )
 from app.models.common import APIResponse
 from app.utils.database import DatabaseManager
@@ -471,6 +485,7 @@ async def calculate_rolling_averages_endpoint(
 
 @router.get(
     "/od-matrix",
+    response_model=ODMatrixResponse,
     summary="Get Origin-Destination Matrix",
     description="Calculates O-D matrix based on vehicles tracked across multiple feeds.",
 )
@@ -485,6 +500,7 @@ async def get_od_matrix(
 
 @router.get(
     "/od-matrix-roads",
+    response_model=ODMatrixResponse,
     summary="Get road-keyed Origin-Destination Matrix",
     description="OD matrix keyed by road corridor position ('main-st@400m' -> "
                 "'main-st@900m') using feed placement; unplaced feeds keep 'feed:<id>' keys.",
@@ -501,6 +517,7 @@ async def get_od_matrix_roads(
 
 @router.get(
     "/heatmap-roads",
+    response_model=List[HeatmapRoadPoint],
     summary="Get Heatmap Data keyed to roads",
     description="Heatmap points projected to WGS84 via each feed's geo homography, "
                 "then snapped to the road registry (road_id, chainage_m per point).",
@@ -515,6 +532,7 @@ async def get_heatmap_roads(
 
 @router.get(
     "/movements",
+    response_model=MovementSummaryResponse,
     summary="Get turning-movement counts",
     description=(
         "Turning-movement counts (through / left / right / u_turn) by class, "
@@ -538,6 +556,7 @@ async def get_movements(
 
 @router.get(
     "/count-matrix",
+    response_model=CountMatrixResponse,
     summary="TMAS-style planning count matrix (15-min buckets)",
     description=(
         "Per-bucket per-feed volume/speed/congestion means plus per-lane, "
@@ -566,6 +585,7 @@ async def get_count_matrix(
 
 @router.get(
     "/count-matrix.csv",
+    response_model=None,  # CSV body (Response), not JSON
     summary="Count matrix as CSV (planner-native export)",
     description=(
         "Same series as /count-matrix, exported CSV (one row per "
@@ -642,6 +662,7 @@ async def export_count_matrix_csv(
 
 @router.get(
     "/corridors.geojson",
+    response_model=None,  # GeoJSON FeatureCollection body (Response)
     summary="Corridor GeoJSON export (road registry + count matrix + VRU conflicts)",
     description=(
         "RFC 7946 GeoJSON FeatureCollection joining the registered road "
@@ -690,6 +711,7 @@ async def export_corridors_geojson(
 
 @router.get(
     "/safety/vru",
+    response_model=VRUConflictSummaryResponse,
     summary="VRU near-miss conflict summary (Vision-Zero tier)",
     description=(
         "Vulnerable-road-user near-miss conflicts per feed / class / severity, "
@@ -717,6 +739,7 @@ async def get_vru_conflicts(
 
 @router.get(
     "/safety/vru-network",
+    response_model=VRUNetworkResponse,
     summary="VRU conflicts keyed to road corridors (network scale)",
     description=(
         "Per-feed VRU near-miss conflicts re-keyed onto the road registry "
@@ -743,6 +766,7 @@ async def get_vru_conflict_network(
 
 @router.get(
     "/training/samples",
+    response_model=List[NegativeSample],
     summary="Hard-negative samples (labeling queue)",
     description=(
         "Captured uncertain-band frames for the model improvement loop: "
@@ -767,6 +791,7 @@ async def get_training_samples(
 
 @router.get(
     "/travel-times",
+    response_model=List[Dict[str, Any]],
     summary="Get Average Travel Times",
     description=(
         "Average feed-to-feed travel times. Persisted journey aggregates "
@@ -801,6 +826,8 @@ async def get_travel_times(
 
     "/heatmap",
 
+    response_model=List[Dict[str, Any]],
+
     summary="Get Heatmap Data",
 
     description="Returns raw points for heatmap generation.",
@@ -828,6 +855,8 @@ async def get_heatmap(
 
     "/forecast-vs-actual",
 
+    response_model=List[Dict[str, Any]],
+
     summary="Get Forecast vs Actual Comparison",
 
     description="Returns time-series data comparing past predictions with actual outcomes.",
@@ -852,6 +881,7 @@ async def get_forecast_vs_actual(
 
 @router.get(
     "/history/{feed_id}",
+    response_model=List[Dict[str, Any]],
     summary="Get Simple History Stats",
     description="Get aggregated vehicle counts and speeds for a specific feed (for Dashboard charts).",
 )
@@ -882,7 +912,8 @@ async def get_feed_history_endpoint(
         logger.warning(f"History fetch failed for {feed_id}, returning empty: {e}")
         return []
 
-@router.get("/emissions", summary="CO2 emissions estimate", tags=["Analytics"])
+@router.get("/emissions", response_model=EmissionsResponse,
+            summary="CO2 emissions estimate", tags=["Analytics"])
 async def get_emissions(
     hours: int = Query(1, ge=1, le=168),
     as_svc: AnalyticsService = Depends(get_analytics_service),
@@ -914,6 +945,7 @@ async def get_emissions(
 
 @router.get(
     "/tracks/summaries",
+    response_model=List[TrackSummaryRow],
     summary="Recent per-track lifecycle summaries",
     tags=["Analytics"],
 )
@@ -932,6 +964,7 @@ async def get_track_summaries(
 
 @router.get(
     "/journeys",
+    response_model=List[VehicleJourney],
     summary="Cross-feed vehicle journeys reconstructed from ReID identities",
     tags=["Analytics"],
 )
@@ -949,6 +982,7 @@ async def get_journeys(
 
 @router.get(
     "/safety/events",
+    response_model=SafetyEventStatsResponse,
     summary="Safety event counts per feed/subtype (+ per-1000-vehicle rates)",
     tags=["Analytics"],
 )
@@ -965,6 +999,7 @@ async def get_safety_event_stats(
 
 @router.get(
     "/feeds/health",
+    response_model=List[FeedHealthRow],
     summary="Persisted feed-health snapshots",
     tags=["Analytics"],
 )
@@ -983,6 +1018,7 @@ async def get_feed_health(
 
 @router.get(
     "/weather/observations",
+    response_model=List[WeatherObservationRow],
     summary="Weather observations (joinable against location metrics)",
     tags=["Analytics"],
 )
@@ -1004,6 +1040,7 @@ async def get_weather_observations(
 
 @router.get(
     "/incidents/lifecycle",
+    response_model=IncidentLifecycleResponse,
     summary="Incident lifecycle aggregates (open/closed, time-to-last-update)",
     tags=["Analytics"],
 )

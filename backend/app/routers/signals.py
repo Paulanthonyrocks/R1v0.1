@@ -1,9 +1,13 @@
-from typing import Literal
+from typing import List, Literal
 from pydantic import BaseModel, ConfigDict
 from fastapi import APIRouter, HTTPException, Depends
 from app.dependency_injection import get_current_operator, get_traffic_signal_service
 from app.services.traffic_signal_service import TrafficSignalService, TrafficSignalControlError
-from app.models.signals import SignalControlStatusEnum
+from app.models.signals import (
+    SignalControlStatusEnum,
+    SignalState,
+    SignalPhaseChangeResponse,
+)
 from app.models.user import User, UserRole
 
 router = APIRouter()
@@ -14,7 +18,7 @@ class SignalPhaseRequest(BaseModel):
     phase: Literal["red", "yellow", "green", "flashing_red", "flashing_yellow", "off"]
 
 
-@router.get("/")
+@router.get("/", response_model=List[SignalState])
 async def get_signals(
     tss: TrafficSignalService = Depends(get_traffic_signal_service),
 ):
@@ -28,7 +32,7 @@ async def get_signals(
         raise HTTPException(status_code=500, detail="Unable to retrieve signals.") from None
 
 
-@router.post("/{signal_id}/set_phase")
+@router.post("/{signal_id}/set_phase", response_model=SignalPhaseChangeResponse)
 async def set_signal_phase(
     signal_id: str,
     request: SignalPhaseRequest,

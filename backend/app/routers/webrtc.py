@@ -17,7 +17,13 @@ class WebRTCOffer(BaseModel):
     sdp: str
     type: str
 
-@router.post("/offer/{feed_id}")
+
+class WebRTCAnswer(BaseModel):
+    sdp: str
+    type: str
+
+
+@router.post("/offer/{feed_id}", response_model=WebRTCAnswer)
 async def webrtc_offer(feed_id: str, offer: WebRTCOffer):
     """
     Receives an SDP offer from a WebRTC client, registers a 

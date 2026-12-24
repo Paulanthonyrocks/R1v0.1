@@ -1,6 +1,6 @@
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from enum import Enum
 
 
@@ -151,3 +151,31 @@ class RouteAnalyticsResponse(BaseModel):
     """Response model for route history analytics."""
     routes: List[RouteAnalyticsEntry]
     analytics: RouteAnalyticsSummary
+
+
+# --- Route action / read response models ---
+
+
+class MessageResponse(BaseModel):
+    """Simple acknowledgement body."""
+
+    message: str
+
+
+class RouteHistoryAnalyticsResponse(BaseModel):
+    """Analytics over the caller's route history (shape varies when empty)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    message: Optional[str] = None
+    most_common_routes: List[Dict[str, Any]] = []
+    time_of_day_histogram: Dict[str, Any] = {}
+    average_distance_km: Optional[float] = None
+    average_duration_min: Optional[float] = None
+    total_routes_analyzed: Optional[int] = None
+
+
+class WorkZonesResponse(BaseModel):
+    """Active work zones (empty when none are active)."""
+
+    work_zones: List[Dict[str, Any]] = []

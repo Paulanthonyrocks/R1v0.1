@@ -98,3 +98,11 @@ class SignalState(BaseModel):
         example=["set_phase", "get_timing_plan"],
         description="List of capabilities supported by this signal interface",
     )
+
+
+class SignalPhaseChangeResponse(BaseModel):
+    """Acknowledgement of an accepted phase-change command."""
+
+    message: str
+    signal_id: str
+    phase: str

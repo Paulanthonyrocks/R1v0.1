@@ -107,12 +107,13 @@ def database_writer_process(
     # otherwise doesn't show up until the interval elapses).
     if rotation_interval_seconds > 0:
         logger.info(
-            f"Proactive DB rotation enabled: every {rotation_interval_seconds / 60.0:.0f} "
-            "min (database.rotation_interval_minutes)."
+            f"Periodic DB maintenance enabled: every {rotation_interval_seconds / 60.0:.0f} "
+            "min (database.rotation_interval_minutes; durable snapshot or in-place VACUUM, "
+            "live inode never swapped)."
         )
     else:
         logger.info(
-            "Proactive DB rotation disabled (database.rotation_interval_minutes <= 0)."
+            "Periodic DB maintenance disabled (database.rotation_interval_minutes <= 0)."
         )
 
     def prune_worker():
@@ -438,15 +439,12 @@ def database_writer_process(
                     logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, feed_metrics={len(feed_metrics_batch)}, track_summaries={len(track_summary_batch)}, movements={len(movement_batch)}, negative_samples={len(negative_sample_batch)}, safety_events={len(safety_event_batch)}, failures={len(failed_items)}), queue_depth={q_depth}")
                     last_metrics_log = now
 
-                # Proactive DB rotation: swap the live file for a VACUUM INTO
-                # copy BEFORE overlayfs corruption accumulates (Dec-19: three
-                # mid-run corruptions in one 74-min run). Between batches =
-                # no in-flight writes in THIS process; other processes
-                # converge on the new inode by their next operation (per-call
-                # sync connections + NullPool async engine). Skipped while
-                # the previous batch had failures -- a sick DB heals via
-                # corruption recovery first; rotation would just add noise.
-                # Rotation must never abort the writer loop.
+                # Periodic DB maintenance: refresh the durable snapshot (or
+                # VACUUM in place) -- never swaps the live inode, so writes from
+                # processes that hold their own connections to the live file are
+                # never dropped. Skipped while the previous batch had failures
+                # -- a sick DB heals via corruption recovery first. Must never
+                # abort the writer loop.
                 if (
                     rotation_interval_seconds > 0
                     and not failed_items
@@ -456,7 +454,7 @@ def database_writer_process(
                         if db_manager.rotate_database():
                             last_rotation = now
                     except Exception as e:
-                        logger.warning(f"Proactive DB rotation errored: {e}")
+                        logger.warning(f"Periodic DB maintenance errored: {e}")
 
             except Exception as e:
                 logger.error(f"Error in database writer loop: {e}", exc_info=True)

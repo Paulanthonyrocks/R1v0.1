@@ -23,6 +23,11 @@ class LoggingConfig(BaseModel):
 
 class DatabaseConfig(BaseModel):
     db_path: str = "backend/data/vehicle_data.db"
+    # Optional live SQLite path. Empty = auto: when db_path lives under
+    # /kaggle (overlayfs, corrupts SQLite mid-run) the live DB is kept at
+    # /tmp/route_one/<name> and db_path becomes the durable snapshot mirror;
+    # otherwise live == db_path. Set this to db_path to disable the split.
+    live_db_path: str = ""
     connection_timeout: int = 30
     query_timeout: int = 60
     cache_size: int = 128
@@ -32,13 +37,11 @@ class DatabaseConfig(BaseModel):
     # the raw retention window. Declared here because `database` is a typed
     # model: a YAML-only key would be silently dropped by pydantic.
     rollup_bucket_seconds: int = 900
-    # Proactive DB rotation interval (minutes). 0 (or negative) = DISABLED:
-    # the database writer swaps the live SQLite file for a VACUUM INTO copy
-    # every N minutes, BEFORE overlayfs corruption accumulates (Dec-19:
-    # three mid-run 'database disk image is malformed' events at ~27/~47/
-    # ~66 min into one run on /kaggle/working). Declared here because
-    # `database` is a typed model: a YAML-only key would be silently
-    # dropped by pydantic.
+    # Periodic DB maintenance interval (minutes). 0 (or negative) = DISABLED.
+    # The database writer refreshes the durable snapshot (SQLite backup API)
+    # or, with no mirror configured, VACUUMs the live DB in place every N
+    # minutes. Never swaps the live inode. Declared here because `database`
+    # is a typed model: a YAML-only key would be silently dropped by pydantic.
     rotation_interval_minutes: int = 0
     schema_: Dict[str, str] = Field(..., alias='schema')
     timescaledb: Dict[str, Any] = {}
@@ -235,6 +238,9 @@ def _resolve_paths(config: AppConfig) -> None:
     db_p = Path(config.database.db_path)
     if not db_p.is_absolute():
         config.database.db_path = str((root_dir / db_p).resolve())
+    live_p = Path(config.database.live_db_path) if config.database.live_db_path else None
+    if live_p is not None and not live_p.is_absolute():
+        config.database.live_db_path = str((root_dir / live_p).resolve())
     
     # 3. Resolve other paths relative to project root
     paths_to_resolve = {

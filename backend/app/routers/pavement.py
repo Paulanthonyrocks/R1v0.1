@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from app.models.pavement import PavementAnalysisResponse, PavementReportsResponse
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ def _pavement_dirs():
 
 @router.post(
     "/analyze",
+    response_model=PavementAnalysisResponse,
     summary="Analyze a pavement image for distresses",
     description="Runs the pavement-analysis package (distress detection, crack/pothole/rutting "
                 "measurement, PCI) on an uploaded image and returns distresses + PCI.",
@@ -63,8 +65,9 @@ async def analyze_pavement(file: UploadFile = File(...)):
         raise HTTPException(status_code=503, detail=str(e))
 
 
-@router.get("/reports", summary="List generated pavement reports")
-async def list_reports() -> Dict[str, Any]:
+@router.get("/reports", response_model=PavementReportsResponse,
+            summary="List generated pavement reports")
+async def list_reports() -> PavementReportsResponse:
     _, report_dir = _pavement_dirs()
     reports: List[Dict[str, Any]] = []
     if report_dir.is_dir():
@@ -75,7 +78,8 @@ async def list_reports() -> Dict[str, Any]:
     return {"reports": reports, "report_dir": str(report_dir)}
 
 
-@router.get("/reports/{name}", summary="Download a generated pavement report")
+@router.get("/reports/{name}", response_model=None,
+            summary="Download a generated pavement report")
 async def get_report(name: str):
     _, report_dir = _pavement_dirs()
     base = report_dir.resolve()

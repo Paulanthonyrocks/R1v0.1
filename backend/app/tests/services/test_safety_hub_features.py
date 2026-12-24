@@ -5,15 +5,32 @@ app/services/__init__.py pulling the full backend chain (feed_manager,
 msgpack, yaml, ...). Same code under test, no venv needed.
 """
 import importlib.util
+import sys
+import types
 import unittest
 from pathlib import Path
 
 SVC = Path(__file__).resolve().parents[2] / "services"
+PACKAGE = "safety_hub_services"
+package = types.ModuleType(PACKAGE)
+package.__path__ = [str(SVC)]
+sys.modules[PACKAGE] = package
+
+# evidence_service imports `from app.services import evidence_integrity`, which
+# would execute the real app/services/__init__.py and drag in the whole service
+# registry (feed_manager -> msgpack/cv2/yaml). Alias app.services onto the stub
+# package so the sibling import resolves and the suite stays dependency-free.
+app_pkg = types.ModuleType("app")
+app_pkg.__path__ = []
+sys.modules.setdefault("app", app_pkg)
+sys.modules["app.services"] = package
+setattr(app_pkg, "services", package)
 
 
 def load(name):
-    spec = importlib.util.spec_from_file_location(name, SVC / f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"{PACKAGE}.{name}", SVC / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -58,6 +75,69 @@ class TestF2Escalation(unittest.TestCase):
     def test_next_level(self):
         lvls = [{"name": "operator", "after_sec": 0}, {"name": "supervisor", "after_sec": 300}]
         self.assertEqual(escalation.next_level(400, lvls), "supervisor")
+
+    def test_incident_row_with_iso_timestamps(self):
+        svc = escalation.EscalationService(config={})
+        payload = escalation.incident_escalation(
+            {
+                "id": "i1",
+                "created_at": "1970-01-01T00:16:40+00:00",  # 1000
+                "status": "REPORTED",
+                "updated_at": "1970-01-01T00:16:40+00:00",
+            },
+            svc,
+            now_ts=1010.0,
+        )
+        self.assertEqual(payload["state"], "OK")
+        self.assertEqual(payload["level"], "operator")
+
+    def test_acknowledged_status_uses_acknowledged_at(self):
+        svc = escalation.EscalationService(config={})
+        payload = escalation.incident_escalation(
+            {
+                "id": "i2",
+                "timestamp": 1000.0,
+                "status": "ACKNOWLEDGED",
+                "acknowledged_at": 1500.0,
+                "updated_at": "1970-01-01T01:00:00+00:00",  # later resolve-style update
+            },
+            svc,
+            now_ts=10000.0,
+        )
+        self.assertEqual(payload["state"], "ACKED")
+        self.assertIsNone(payload["level"])
+
+    def test_acknowledged_status_falls_back_to_updated_at(self):
+        # Pre-migration rows have no acknowledged_at; status transition still
+        # stamps updated_at, so ACKED must remain reachable.
+        svc = escalation.EscalationService(config={})
+        payload = escalation.incident_escalation(
+            {
+                "id": "i2b",
+                "timestamp": 1000.0,
+                "status": "ACKNOWLEDGED",
+                "updated_at": "1970-01-01T00:25:00+00:00",
+            },
+            svc,
+            now_ts=10000.0,
+        )
+        self.assertEqual(payload["state"], "ACKED")
+        self.assertIsNone(payload["level"])
+
+    def test_unacknowledged_row_escalates(self):
+        svc = escalation.EscalationService(config={})
+        payload = escalation.incident_escalation(
+            {
+                "id": "i3",
+                "timestamp": 1000.0,
+                "status": "REPORTED",
+                "updated_at": "1970-01-01T00:16:40+00:00",
+            },
+            svc,
+            now_ts=1000.0 + 1000.0,
+        )
+        self.assertEqual(payload["state"], "OVERDUE")
+        self.assertEqual(payload["level"], "command")
 
 
 class TestF3Privacy(unittest.TestCase):

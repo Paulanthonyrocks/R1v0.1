@@ -40,3 +40,18 @@ class PavementAnalysisResponse(BaseModel):
     image_url: Optional[str] = None
     report_url: Optional[str] = None
     plot_url: Optional[str] = None
+
+
+class PavementReportInfo(BaseModel):
+    """One generated report file on disk."""
+
+    name: str
+    size: int
+    modified: float
+
+
+class PavementReportsResponse(BaseModel):
+    """Listing of generated pavement reports."""
+
+    reports: List[PavementReportInfo] = []
+    report_dir: str

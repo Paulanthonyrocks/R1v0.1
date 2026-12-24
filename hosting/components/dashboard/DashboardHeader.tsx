@@ -42,6 +42,7 @@ const DashboardHeader: React.FC = () => {
         { href: '/surveillance', label: 'SURVEILLANCE', icon: LayoutGrid },
         { href: '/anomalies', label: 'ANOMALIES', icon: Zap },
         { href: '/incidents', label: 'INCIDENTS', icon: AlertTriangle },
+        { href: '/safety', label: 'SAFETY', icon: ShieldCheck },
         { href: '/signals', label: 'SIGNALS', icon: Signal },
         { href: '/impacts', label: 'IMPACTS', icon: CloudSun },
         { href: '/dashboard/tracking', label: 'TRACKING', icon: Navigation },

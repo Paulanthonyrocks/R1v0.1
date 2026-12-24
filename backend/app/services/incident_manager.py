@@ -475,6 +475,14 @@ class IncidentManager:
                 "status": new_status.value,
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }
+            # Persist the acknowledge time once, when the incident first leaves
+            # the open states. Later transitions (resolve, clear) keep it, so
+            # the escalation SLA reflects when it was actually acknowledged.
+            if (
+                new_status.value not in ("NEW", "REPORTED")
+                and existing.get("acknowledged_at") is None
+            ):
+                updates["acknowledged_at"] = time.time()
             if notes:
                 updates["resolution_notes"] = notes
 

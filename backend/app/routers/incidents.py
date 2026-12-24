@@ -3,7 +3,16 @@ import logging
 import time
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Any, Dict, List, Optional
-from app.models.incidents import Incident, IncidentCreate, IncidentUpdate, IncidentStatus
+from app.models.incidents import (
+    Incident,
+    IncidentCreate,
+    IncidentUpdate,
+    IncidentStatus,
+    IncidentEscalationsResponse,
+    EvidenceManifest,
+    EvidenceExportResponse,
+    EvidenceVerifyReport,
+)
 from app.services.services import get_incident_manager, get_database_manager
 from app.services.incident_manager import IncidentManager
 from app.dependency_injection import get_current_active_user, get_current_admin
@@ -115,7 +124,7 @@ async def update_incident(
     return updated_record
 
 
-@router.get("/search/results", summary="Forensic search (feature 5)")
+@router.get("/search/results", response_model=List[Incident], summary="Forensic search (feature 5)")
 async def search_incidents(
     type: Optional[str] = None,
     severity: Optional[str] = None,
@@ -139,7 +148,52 @@ async def search_incidents(
     return filter_incidents(incidents, filters, limit)
 
 
-@router.get("/{incident_id}/evidence", summary="Evidence bundle (feature 1)")
+@router.get("/escalations", response_model=IncidentEscalationsResponse,
+            summary="Escalation states for many incidents (feature 2)")
+async def list_incident_escalations(
+    ids: Optional[str] = Query(
+        None,
+        description="Comma-separated incident IDs (max 200). Omit for the latest incidents.",
+    ),
+    limit: int = Query(100, ge=1, le=200),
+    db = Depends(get_database_manager),
+):
+    """Bulk escalation states in one response.
+
+    Polling one escalation per incident each 30s blew the 60 req/min rate
+    limit, and every incident that vanished server-side (DB corruption
+    recovery) produced a 404 from the per-incident route. One 200 response
+    carries the states of rows that still exist plus the requested ids that
+    no longer do, so the UI can prune them without error noise.
+    """
+    from app.config import get_current_config
+    from app.services.escalation_service import EscalationService, incident_escalation
+
+    requested: Optional[List[str]] = None
+    if ids is not None:
+        requested = [i.strip() for i in ids.split(",") if i.strip()][:200]
+    if requested is not None:
+        rows = await db.get_incidents_by_ids(requested)
+    else:
+        rows = await db.get_incidents(limit=limit, offset=0, filters={})
+
+    svc = EscalationService(config=get_current_config().model_dump())
+    now = time.time()
+    states: Dict[str, Dict[str, Any]] = {}
+    found = set()
+    for row in rows:
+        incident_id = row.get("id")
+        if not incident_id:
+            continue
+        payload = incident_escalation(row, svc, now)
+        states[incident_id] = {"state": payload["state"], "level": payload["level"]}
+        found.add(incident_id)
+    missing = [i for i in requested if i not in found] if requested is not None else []
+    return {"states": states, "missing": missing}
+
+
+@router.get("/{incident_id}/evidence", response_model=EvidenceManifest,
+            summary="Evidence bundle (feature 1)")
 async def get_incident_evidence(
     incident_id: str,
     db = Depends(get_database_manager),
@@ -189,7 +243,8 @@ async def _audit_evidence_access(
         logger.warning(f"Evidence access audit write failed ({action}): {e}")
 
 
-@router.get("/{incident_id}/evidence/export", summary="Export evidence for release")
+@router.get("/{incident_id}/evidence/export", response_model=EvidenceExportResponse,
+            summary="Export evidence for release")
 async def export_incident_evidence(
     incident_id: str,
     current_user: User = Depends(get_current_admin),
@@ -262,7 +317,8 @@ async def export_incident_evidence(
     }
 
 
-@router.get("/{incident_id}/evidence/verify", summary="Verify evidence bundle integrity")
+@router.get("/{incident_id}/evidence/verify", response_model=EvidenceVerifyReport,
+            summary="Verify evidence bundle integrity")
 async def verify_incident_evidence(
     incident_id: str,
     current_user: User = Depends(get_current_admin),
@@ -308,6 +364,7 @@ async def verify_incident_evidence(
 
 
 @router.get("/{incident_id}/evidence/release/verify",
+            response_model=EvidenceVerifyReport,
             summary="Verify masked release bundle integrity")
 async def verify_incident_release(
     incident_id: str,
@@ -338,33 +395,3 @@ async def verify_incident_release(
         current_user,
     )
     return report
-
-
-@router.get("/{incident_id}/escalation", summary="Escalation state (feature 2)")
-async def get_incident_escalation(
-    incident_id: str,
-    db = Depends(get_database_manager),
-):
-    """OK/DUE/OVERDUE/ACKED computed from created/ack timestamps + config."""
-    import time
-    from app.services.escalation_service import EscalationService
-    from app.config import get_current_config
-
-    incident = await db.get_incident_by_id(incident_id)
-    if not incident:
-        raise HTTPException(status_code=404, detail="Incident not found")
-    svc = EscalationService(config=get_current_config().model_dump())
-    created = incident.get("timestamp") or incident.get("created_at") or time.time()
-    try:
-        created_ts = float(created)
-    except (TypeError, ValueError):
-        created_ts = time.time()
-    ack_ts = incident.get("acknowledged_at")
-    try:
-        ack_ts = float(ack_ts) if ack_ts is not None else None
-    except (TypeError, ValueError):
-        ack_ts = None
-    now = time.time()
-    return {"incident_id": incident_id,
-            "state": svc.state(created_ts, ack_ts, now),
-            "level": svc.level(created_ts, now)}

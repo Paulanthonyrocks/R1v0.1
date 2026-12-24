@@ -8,6 +8,11 @@ export interface APIOptions {
     timeout?: number;
 }
 
+// Per-request options. `silent` suppresses the global errorNotifier toast/console
+// fan-out for expected failures (e.g. polling an incident that no longer exists);
+// the error is still thrown so the caller can decide what to do.
+export type APIRequestOptions = RequestInit & { timeout?: number; silent?: boolean };
+
 export interface APIError extends Error {
     status?: number;
     statusText?: string;
@@ -81,7 +86,7 @@ export class APIClient {
         return APIClient.instance;
     }
 
-    private async fetchWithTimeout(url: string, options: RequestInit & { timeout?: number }): Promise<Response> {
+    private async fetchWithTimeout(url: string, options: APIRequestOptions): Promise<Response> {
         const controller = new AbortController();
         // AUDIT: compose the caller's abort signal with the deadline so a late
         // response body read is still cancellable; the deadline also clears only
@@ -155,7 +160,7 @@ export class APIClient {
         return error;
     }
 
-    async request<T>(path: string, options: RequestInit & { timeout?: number } = {}, retryAttempt: number = 0, authReplayed = false): Promise<T> {
+    async request<T>(path: string, options: APIRequestOptions = {}, retryAttempt: number = 0, authReplayed = false): Promise<T> {
         const url = withTunnelPassword(new URL(path, this.baseURL).toString());
         // AUDIT (session/transport fix): Authorization is computed per request from
         // TokenManager instead of being cached on this.headers — a cached header went
@@ -191,7 +196,7 @@ export class APIClient {
             const method = (options.method ?? 'GET').toUpperCase();
             // AUDIT: retry transient 5xx only for safe (idempotent) methods — a
             // retried POST/PUT/PATCH/DELETE could duplicate a mutation.
-            if ((status === 502 || status === 503 || status === 504 || status === 511) && retryAttempt < 4
+            if ((status === 502 || status === 503 || status === 504 || status === 511) && retryAttempt < 2
                 && APIClient.RETRYABLE_METHODS.has(method)) {
                 await new Promise((resolve) => setTimeout(resolve, 500 * Math.pow(2, retryAttempt)));
                 return this.request<T>(path, options, retryAttempt + 1, authReplayed);
@@ -210,7 +215,7 @@ export class APIClient {
                     throw error;
                 }
                 const errorMessage = 'Request timed out. Please check your internet connection or try again later.';
-                errorNotifier.error(errorMessage);
+                if (!options.silent) errorNotifier.error(errorMessage);
                 throw new Error(errorMessage);
             }
             let errorMessage = 'An unknown API error occurred';
@@ -218,13 +223,13 @@ export class APIClient {
                 errorMessage = `An API error occurred: ${error.message}`;
             }
 
-            errorNotifier.error(errorMessage);
+            if (!options.silent) errorNotifier.error(errorMessage);
             throw error;
         }
     }
 
     // Convenience methods
-    async get<T>(path: string, params?: Record<string, string>, options: RequestInit & { timeout?: number } = {}): Promise<T> {
+    async get<T>(path: string, params?: Record<string, string>, options: APIRequestOptions = {}): Promise<T> {
         const url = new URL(path, this.baseURL);
         if (params) {
             Object.entries(params).forEach(([key, value]) => {

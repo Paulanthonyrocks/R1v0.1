@@ -30,7 +30,7 @@ import {
   EvidenceManifest,
   escalationBadgeClass,
   evidenceSummary,
-  fetchEscalation,
+  fetchEscalationStates,
   fetchEvidence,
   searchIncidents,
 } from '@/lib/safetyHub';
@@ -84,18 +84,29 @@ export default function IncidentsPage() {
     };
 
     const fetchEscalations = async (list: Incident[]) => {
+        if (list.length === 0) {
+            setEscalations({});
+            return;
+        }
+        const ids = list.map((inc) => inc.id);
+        // One bulk request per poll (instead of N sequential per-incident
+        // calls): stays under the 60 req/min backend limit and never emits a
+        // 404 for a row that vanished server-side.
+        const res = await fetchEscalationStates(ids);
+        if (!res) return; // transient failure: keep the previous badges
         const map: Record<string, EscalationInfo> = {};
-        // Fetch sequentially so a transient 502 on one escalation doesn't
-        // abort the rest (Promise.all rejects on the first rejection).
-        for (const inc of list) {
-            try {
-                const esc = await fetchEscalation(inc.id);
-                if (esc) map[inc.id] = esc;
-            } catch (e) {
-                console.error(`Failed to fetch escalation for ${inc.id}:`, e);
-            }
+        for (const [id, info] of Object.entries(res.states || {})) {
+            map[id] = { incident_id: id, state: info.state, level: info.level };
         }
         setEscalations(map);
+        const requested = new Set(ids);
+        const gone = new Set((res.missing || []).filter((id) => requested.has(id)));
+        if (gone.size > 0) {
+            // The incident rows no longer exist server-side (e.g. SQLite
+            // corruption recovery swapped in a restored/fresh DB). Drop them
+            // locally so the UI doesn't keep polling dead ids.
+            setIncidents((prev) => prev.filter((inc) => !gone.has(inc.id)));
+        }
     };
 
     const fetchIncidents = async () => {

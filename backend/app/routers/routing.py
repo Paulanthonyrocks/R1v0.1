@@ -12,6 +12,9 @@ from app.models.routing import (
     RouteHistoryEntry,
     UserRoutingProfile,
     SupportedAreasResponse,
+    MessageResponse,
+    RouteHistoryAnalyticsResponse,
+    WorkZonesResponse,
 )
 from app.dependency_injection import get_current_active_user, get_personalized_routing_service, get_route_optimization_service
 from app.services.personalized_routing_service import PersonalizedRoutingService
@@ -87,6 +90,7 @@ async def get_personalized_route(
 @router.post(
     "/history",
     status_code=201,
+    response_model=MessageResponse,
     summary="Record Route History",
     description="Record a completed route in user's history",
 )
@@ -168,6 +172,7 @@ async def get_route_history(
 
 @router.get(
     "/history/analytics", 
+    response_model=RouteHistoryAnalyticsResponse,
     summary="Get route history analytics for the current user",
     description="Returns analytics on the user's route history, such as most common routes, time-of-day patterns, etc.",
 )
@@ -195,6 +200,7 @@ async def get_route_history_analytics(
 
 @router.post(
     "/suggestions/feedback",
+    response_model=MessageResponse,
     summary="Record Feedback on Proactive Suggestion",
     description="Allows users to submit feedback (acceptance, rejection, rating, text) on a proactive route suggestion they received.",
     status_code=200,
@@ -274,6 +280,7 @@ async def get_supported_areas(
 
 @router.get(
     "/work-zones",
+    response_model=WorkZonesResponse,
     summary="Active work zones (feature 9)",
     description="Scheduled speed/lane overrides with expiry. Empty when none active.",
 )

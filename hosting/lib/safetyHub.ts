@@ -88,10 +88,25 @@ function client(): APIClient {
   return APIClient.getInstance({ baseURL: getApiBrowserBaseURL() });
 }
 
-export async function fetchEscalation(incidentId: string): Promise<EscalationInfo | null> {
+export interface EscalationStatesResponse {
+  states: Record<string, { state: EscalationState; level: string | null }>;
+  /** Requested ids the backend no longer has (e.g. DB recreated/restored). */
+  missing: string[];
+}
+
+// Bulk poll: one request covers every incident on screen. Per-incident polls
+// blew the 60 req/min rate limit and each vanished row returned a 404
+// (surfaced as a browser console error + global toast). The batch endpoint
+// answers 200 with only the rows that exist plus `missing`.
+export async function fetchEscalationStates(
+  ids: string[]
+): Promise<EscalationStatesResponse | null> {
   try {
-    return await client().get<EscalationInfo>(
-      `/api/v1/incidents/${encodeURIComponent(incidentId)}/escalation`
+    const params = ids.length > 0 ? { ids: ids.join(',') } : undefined;
+    return await client().get<EscalationStatesResponse>(
+      '/api/v1/incidents/escalations',
+      params,
+      { silent: true }
     );
   } catch {
     return null;

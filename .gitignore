@@ -99,6 +99,10 @@ backend/tests/*
 # degraded tier (rate-limited repeat, INFO on recovery) -- not only at reap
 # time, which left a 17.5s-RTT tunnel stall visible only after the kill.
 !backend/tests/test_ws_rtt_visibility.py
+# Dec-24: maintained response-model regression. Every REST route must declare
+# response_model and each read-path model must validate degraded/error payloads
+# without dropping keys (extra="allow" aggregates).
+!backend/tests/test_response_models.py
 # Tailgating / behavior-events tests: ignored per user request (fall under
 # backend/tests/* above); kept locally, not committed.
 backend/app/tests/

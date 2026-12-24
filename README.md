@@ -106,8 +106,8 @@ All routers are mounted under `/api/v1` (see `app/main.py` `include_router` call
 
 | Prefix | Router | Main endpoints |
 |---|---|---|
-| `/api/v1/feeds` | feeds.py | `GET/POST /`, `GET /{id}`, `PATCH /{id}/config`, `DELETE /{id}`, `POST /{id}/start|stop|restart`, `POST /start-all`, `POST /stop-all`, `GET /sample-feed-data`, `GET /{id}/kpis`, `GET /{id}/metrics-history` |
-| `/api/v1/incidents` | incidents.py | `GET/POST /`, `POST /{id}/acknowledge`, `POST /{id}/resolve`, `PATCH /{id}`, `GET /search/results`, evidence bundle endpoints `/{id}/evidence[/export|/verify|/release/verify]`, `GET /{id}/escalation` |
+| `/api/v1/feeds` | feeds.py | `GET/POST /`, `GET /{id}`, `PATCH /{id}/config`, `DELETE /{id}`, `POST /{id}/start|stop|restart`, `POST /start-all`, `POST /stop-all`, `GET /{id}/kpis`, `GET /{id}/metrics-history` |
+| `/api/v1/incidents` | incidents.py | `GET/POST /`, `POST /{id}/acknowledge`, `POST /{id}/resolve`, `PATCH /{id}`, `GET /search/results`, evidence bundle endpoints `/{id}/evidence[/export|/verify|/release/verify]`, `GET /escalations` (bulk) |
 | `/api/v1/vehicles` | vehicles.py | `GET /`, `GET /tracks`, `GET /{license_plate}`, `GET /global/list`, `GET /global/{id}/history`, `GET /global/{id}/gallery`, ANPR `GET /plates/check`, `GET /plates/lists` |
 | `/api/v1/analytics` | analysis.py | `GET /trends`, `POST /detect-anomalies`, `POST /predict-incident-likelihood`, `POST /predictions/location`, `GET /nodes/congestion`, `POST /analyze/*` (average_traffic, pattern, anomaly, time_series, rolling_averages), `GET /od-matrix[-roads]`, `GET /heatmap-roads`, `GET /travel-times`, `GET /history/{feed_id}`, `GET /emissions` |
 | `/api/v1/alerts` | alerts.py | `GET /`, `DELETE /{id}`, `PATCH /{id}/acknowledge` |

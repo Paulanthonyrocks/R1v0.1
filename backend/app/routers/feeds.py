@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Any, Dict, List
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -6,7 +6,6 @@ from fastapi.responses import JSONResponse
 from app.dependency_injection import (
     get_feed_manager,
     get_current_active_user,
-    get_current_active_user_optional,
     get_current_admin,
 )
 from app.services.feed_manager import (
@@ -82,37 +81,6 @@ async def get_all_feeds_status(
     except Exception as e:
         logger.error(f"Failed to retrieve feed statuses: {e}", exc_info=True)
         raise OperationFailed(detail="Failed to retrieve feed statuses.")
-
-
-@router.get(
-    "/sample-feed-data",
-    response_model=APIResponse[dict],
-    summary="Get Latest Metrics for Sample Feed",
-    description="Returns the latest metrics for the sample video feed.",
-)
-async def get_sample_feed_data(
-    fm: FeedManager = Depends(get_feed_manager),
-    current_user: Optional[User] = Depends(get_current_active_user_optional),
-) -> APIResponse[dict]:
-    logger.info(
-        f"GET /feeds/sample-feed-data endpoint called by user: {current_user.email if current_user else 'anonymous'}"
-    )
-    if not fm._sample_feed_id or not fm.process_registry.get(fm._sample_feed_id):
-        raise ResourceNotFound(detail="Sample feed not found.")
-
-    sample_feed_entry = fm.process_registry[fm._sample_feed_id]
-
-    if sample_feed_entry["status"] != "running":
-        raise BadRequest(detail="Sample feed is not running.")
-
-    metrics = sample_feed_entry["latest_metrics"]
-    if not metrics:
-        return APIResponse.success(
-            data={}, message="No metrics available yet for sample feed."
-        )
-    return APIResponse.success(
-        data=metrics, message="Successfully retrieved sample feed metrics."
-    )
 
 
 @router.post(
@@ -383,7 +351,8 @@ async def get_specific_feed_status(
     )
 
 
-@router.get("/{feed_id}/metrics-history", summary="Get per-second metrics history for a feed")
+@router.get("/{feed_id}/metrics-history", response_model=APIResponse[Dict[str, Any]],
+            summary="Get per-second metrics history for a feed")
 async def get_feed_metrics_history(
     feed_id: str,
     limit: int = 300,
@@ -405,7 +374,8 @@ async def get_feed_metrics_history(
     )
 
 
-@router.get("/{feed_id}/kpis", summary="Get latest KPIs for a specific feed")
+@router.get("/{feed_id}/kpis", response_model=Dict[str, Any],
+            summary="Get latest KPIs for a specific feed")
 async def get_feed_kpis(
     feed_id: str,
     fm: FeedManager = Depends(get_feed_manager),

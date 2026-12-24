@@ -8,6 +8,23 @@ from datetime import datetime
 
 router = APIRouter(tags=["Vehicles"])
 
+
+class PlateCheckResponse(BaseModel):
+    """Static ANPR allow/block lookup result."""
+
+    plate: str
+    blocked: bool = False
+    allowed: bool = False
+    known: bool = False
+    unconfigured: bool = False
+
+
+class PlateListsResponse(BaseModel):
+    """Configured ANPR allow/block lists (empty when ANPR disabled)."""
+
+    allow: List[str] = []
+    block: List[str] = []
+
 class IdentifiedVehicleResponse(BaseModel):
     license_plate: str
     vehicle_type: Optional[str] = None
@@ -201,7 +218,8 @@ async def get_vehicle_reid_gallery(
     )
 
 
-@router.get("/plates/check", summary="ANPR allow/block check (feature 8)")
+@router.get("/plates/check", response_model=PlateCheckResponse,
+            summary="ANPR allow/block check (feature 8)")
 async def check_plate(
     plate: str = Query(...),
 
@@ -214,7 +232,8 @@ async def check_plate(
     return svc.check_plate(plate)
 
 
-@router.get("/plates/lists", summary="ANPR lists (feature 8)")
+@router.get("/plates/lists", response_model=PlateListsResponse,
+            summary="ANPR lists (feature 8)")
 async def plate_lists():
     """[] when ANPR disabled (honest empty)."""
     from app.services.anpr_service import ANPRService

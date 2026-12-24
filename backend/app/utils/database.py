@@ -1,6 +1,7 @@
 # backend/app/utils/database.py
 
 import asyncio
+import shutil
 import sqlite3
 import threading
 import logging
@@ -263,7 +264,30 @@ class DatabaseManager:
                 # If we are in /home/user/R1v0.1/backend/app/utils/database.py, project_root is R1v0.1
                 path_obj = project_root / self.sqlite_db_path_str
 
-            self.sqlite_db_path = path_obj.resolve()
+            configured_path = path_obj.resolve()
+
+            # Live-vs-durable split: /kaggle/working (overlayfs) corrupts a live
+            # SQLite file mid-run (Dec-21: three full wipes in 66 minutes even
+            # with rotation + DELETE journal). Keep the live DB on the local
+            # /tmp filesystem and mirror validated snapshots back to the
+            # configured db_path, which becomes the cross-session durable copy.
+            # Config `database.live_db_path` overrides the auto-detection;
+            # pointing it at db_path disables the split.
+            live_raw = (db_config.get("live_db_path") or "").strip()
+            if live_raw:
+                live_path = Path(live_raw)
+                if not live_path.is_absolute():
+                    live_path = Path(__file__).resolve().parent.parent.parent.parent / live_path
+                live_path = live_path.resolve()
+            elif self._is_corruption_prone_path(configured_path):
+                live_path = Path("/tmp/route_one") / configured_path.name
+            else:
+                live_path = configured_path
+
+            self._durable_db_path: Optional[Path] = (
+                configured_path if live_path != configured_path else None
+            )
+            self.sqlite_db_path = live_path
 
             if not self.sqlite_db_path.parent.exists():
                 try:
@@ -276,7 +300,21 @@ class DatabaseManager:
                         f"Failed to create database directory {self.sqlite_db_path.parent}: {e}"
                     ) from e
 
+            if self._durable_db_path is not None:
+                try:
+                    self._durable_db_path.parent.mkdir(parents=True, exist_ok=True)
+                except OSError as e:
+                    logger.warning(
+                        f"Could not create durable DB directory "
+                        f"{self._durable_db_path.parent}: {e}"
+                    )
+
             logger.info(f"SQLite database path configured to: {self.sqlite_db_path}")
+            if self._durable_db_path is not None:
+                logger.info(
+                    f"SQLite durable mirror configured to: {self._durable_db_path} "
+                    "(live DB kept off the corruption-prone mount)"
+                )
 
             timescale_config = config.get("timescaledb", {})
             if timescale_config.get("enabled", False):
@@ -632,90 +670,43 @@ class DatabaseManager:
             return None
 
     def rotate_database(self) -> bool:
-        """Proactively swap the live DB for a validated VACUUM INTO copy.
+        """Periodic DB maintenance that never swaps the live inode.
 
-        Corruption on /kaggle/working is a matter of WHEN, not IF (Dec-19:
-        three mid-run 'database disk image is malformed' events at ~27, ~47
-        and ~66 min into one run). Rotating before pages go bad removes the
-        failure class instead of healing it after the fact. The copy is
-        built on a PID-unique temp file, validated (tables exist AND
-        quick_check ok), then swapped in with os.replace -- readers on the
-        old inode finish cleanly, new connections open the fresh file.
-
-        Cross-process convergence needs no coordination: sync connections
-        are opened per call (each save batch takes a fresh connection at
-        the current path), and the async engine runs NullPool (fresh
-        connection per checkout), so every process lands on the new inode
-        by its next operation.
-
-        Call BETWEEN write batches in the single-writer process (the
-        database writer loop). VACUUM INTO is proportional to DB size --
-        the loop stalls for its duration; keep the interval above the
-        batch cadence. Returns True when a fresh file is live.
+        The previous implementation VACUUM-INTO'd the live file and called
+        os.replace to swap it in. That silently dropped writes: other processes
+        write directly (IncidentManager.create_incident does not go through the
+        writer queue), so any row committed between the VACUUM snapshot and
+        os.replace vanished from the new file — incidents disappeared and
+        their escalation/evidence endpoints 404'd. Instead:
+          * with a durable mirror configured: refresh it via the SQLite backup
+            API (consistent snapshot, live file and inode untouched);
+          * without one: VACUUM the live file in place (exclusive lock for the
+            duration; concurrent writers wait on busy_timeout).
+        Called between write batches in the database writer process.
         """
         if not self.sqlite_db_path:
             return False
         path = Path(self.sqlite_db_path)
         if not path.exists():
             return False
-        tmp_path = path.with_name(
-            f"{path.name}.rotating.{os.getpid()}.{time.time_ns()}"
-        )
+        if self._durable_db_path is not None:
+            if not self._write_durable_snapshot():
+                logger.warning("DB durable snapshot refresh failed; previous snapshot kept.")
+                return False
+            logger.info(f"Durable DB snapshot refreshed at {self._durable_db_path}.")
+            return True
         try:
             conn = sqlite3.connect(str(path), timeout=10.0)
             try:
                 conn.execute("PRAGMA busy_timeout=10000;")
-                conn.execute("VACUUM INTO ?", (str(tmp_path),))
+                conn.execute("VACUUM;")
             finally:
                 conn.close()
-            # Validate before swapping: same contract as corruption recovery.
-            vconn = sqlite3.connect(str(tmp_path), timeout=10.0)
-            try:
-                n_tables = vconn.execute(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
-                ).fetchone()[0]
-                qc = vconn.execute("PRAGMA quick_check(1);").fetchone()
-            finally:
-                vconn.close()
-            if n_tables <= 0 or qc is None or qc[0] != "ok":
-                logger.error(
-                    f"DB rotation aborted: rotated copy failed validation "
-                    f"(tables={n_tables}, quick_check={qc[0] if qc else 'none'}); "
-                    "live DB untouched."
-                )
-                return False
-            os.replace(str(tmp_path), str(path))
-            # Sidecars of the OLD inode must not sit next to the fresh file
-            # (a stale -journal/-wal is replayed or rejected against the new
-            # DB on next connect). VACUUM INTO produces one clean file.
-            for suffix in ("-journal", "-wal", "-shm"):
-                side = path.with_name(path.name + suffix)
-                try:
-                    side.unlink()
-                except OSError:
-                    pass
-            # Re-point this process's async engine at the new file; sync
-            # connections are per-call and pick up the new inode on their
-            # own.
-            try:
-                self._configure_sqlite_async_engine(path)
-            except Exception as e:
-                logger.warning(
-                    f"Could not recreate async engine after rotation: {e}"
-                )
-            logger.info(
-                f"SQLite DB rotated proactively (VACUUM INTO, {n_tables} "
-                "tables, quick_check ok); previous file replaced."
-            )
+            logger.info("SQLite DB compacted in place (VACUUM, no inode swap).")
             return True
         except sqlite3.Error as e:
-            logger.warning(f"DB rotation failed (live DB untouched): {e}")
+            logger.warning(f"DB in-place VACUUM failed (live DB untouched): {e}")
             return False
-        finally:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass  # already swapped in (os.replace) or never created
 
     def _get_sqlite_connection(self) -> sqlite3.Connection:
         if not self.sqlite_db_path:
@@ -905,6 +896,147 @@ class DatabaseManager:
         except OSError as qe:
             logger.error(f"Could not quarantine corrupt DB {path}: {qe}")
 
+    @staticmethod
+    def _is_corruption_prone_path(path: Path) -> bool:
+        """True for paths under /kaggle (overlayfs/FUSE mount) where SQLite
+        files repeatedly corrupt mid-run while processes are writing them."""
+        try:
+            parts = {p.lower() for p in Path(path).parts}
+        except (TypeError, ValueError):
+            return False
+        return "kaggle" in parts
+
+    @staticmethod
+    def _db_file_is_healthy(path: Path) -> bool:
+        """Header magic + quick_check + at least one table. False for
+        missing/corrupt/empty. The magic check runs first because a hot -wal
+        can hide a scribbled main file from quick_check (WAL replay presents a
+        valid view)."""
+        try:
+            DatabaseManager._raise_if_db_file_corrupt(path)
+        except sqlite3.Error:
+            return False
+        try:
+            conn = sqlite3.connect(str(path), timeout=5.0)
+        except sqlite3.Error:
+            return False
+        try:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+            ).fetchone()[0]
+            qc = conn.execute("PRAGMA quick_check(1);").fetchone()
+            return n > 0 and qc is not None and qc[0] == "ok"
+        except sqlite3.Error:
+            return False
+        finally:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _restore_from_durable_if_needed(self) -> bool:
+        """Restore the live DB from the durable mirror when the live file is
+        missing or unusable. A healthy live file always wins: processes inside
+        a running session are writing to it, while the mirror is a snapshot
+        refreshed on rotation/shutdown."""
+        if not self._durable_db_path or not self.sqlite_db_path:
+            return False
+        live = Path(self.sqlite_db_path)
+        durable = Path(self._durable_db_path)
+        if not durable.exists():
+            return False
+        if live.exists():
+            if self._db_file_is_healthy(live):
+                return False
+            # Corrupt/empty live file: move it aside before dropping the mirror
+            # copy in (keeps the corrupt file for forensics, as usual).
+            self._quarantine_corrupt_db(force=True)
+            if live.exists():
+                return False  # quarantine failed; don't clobber a live file
+        if not self._db_file_is_healthy(durable):
+            logger.warning(
+                f"Durable DB snapshot {durable} is missing or failed validation; "
+                "cannot restore live DB from it."
+            )
+            return False
+        tmp = live.with_name(f"{live.name}.restoring.{os.getpid()}.{time.time_ns()}")
+        try:
+            live.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(str(durable), str(tmp))
+            os.replace(str(tmp), str(live))
+            # Stale sidecars must not sit next to the restored file.
+            for suffix in ("-journal", "-wal", "-shm"):
+                try:
+                    live.with_name(live.name + suffix).unlink()
+                except OSError:
+                    pass
+            logger.info(
+                f"Restored SQLite DB {live} from durable snapshot {durable}."
+            )
+            return True
+        except OSError as e:
+            logger.error(f"Failed to restore SQLite DB from durable snapshot: {e}")
+            return False
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def _write_durable_snapshot(self) -> bool:
+        """Refresh the durable mirror from the live DB without swapping the
+        live inode (SQLite's backup API produces a consistent snapshot while
+        other processes keep writing to the live file)."""
+        if self._durable_db_path is None:
+            return True
+        if not self.sqlite_db_path:
+            return False
+        live = Path(self.sqlite_db_path)
+        durable = Path(self._durable_db_path)
+        if not live.exists():
+            return False
+        tmp = durable.with_name(f"{durable.name}.snapshot.{os.getpid()}.{time.time_ns()}")
+        try:
+            durable.parent.mkdir(parents=True, exist_ok=True)
+            src = sqlite3.connect(str(live), timeout=10.0)
+            try:
+                dst = sqlite3.connect(str(tmp), timeout=10.0)
+                try:
+                    src.backup(dst)
+                    dst.execute("PRAGMA journal_mode=DELETE;")
+                    n_tables = dst.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                    ).fetchone()[0]
+                    qc = dst.execute("PRAGMA quick_check(1);").fetchone()
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            if n_tables <= 0 or qc is None or qc[0] != "ok":
+                logger.error(
+                    f"Durable DB snapshot failed validation (tables={n_tables}, "
+                    f"quick_check={qc[0] if qc else 'none'}); keeping previous snapshot."
+                )
+                return False
+            os.replace(str(tmp), str(durable))
+            for suffix in ("-journal", "-wal", "-shm"):
+                try:
+                    durable.with_name(durable.name + suffix).unlink()
+                except OSError:
+                    pass
+            return True
+        except sqlite3.Error as e:
+            logger.warning(f"Durable DB snapshot failed: {e}")
+            return False
+        except OSError as e:
+            logger.warning(f"Durable DB snapshot swap failed: {e}")
+            return False
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
     def _try_acquire_schema_lock(self) -> bool:
         """Cross-process guard so only ONE process ever runs schema DDL.
 
@@ -997,6 +1129,18 @@ class DatabaseManager:
             self._quarantine_corrupt_db(force=True)
             if path.exists():
                 return False  # quarantine failed; surface the original error
+            # Prefer the durable mirror over an empty schema: a corrupted live
+            # file used to wipe every incident/evidence/ReID row. The mirror is
+            # the last validated snapshot, so recovery now restores data
+            # instead of starting from zero.
+            if self._restore_from_durable_if_needed():
+                try:
+                    self._configure_sqlite_async_engine(path)
+                except Exception as e:
+                    logger.warning(
+                        f"Could not recreate async engine after durable restore: {e}"
+                    )
+                return True
             return self._create_fresh_schema_with_retry(path)
         finally:
             self._release_schema_lock()
@@ -1134,6 +1278,12 @@ class DatabaseManager:
         if not self.sqlite_db_path:
             logger.error("Cannot initialize SQLite DB: path not set.")
             return
+        # Restore from the durable mirror if the live file is missing or
+        # corrupt (fresh /tmp after a Kaggle session aside, or a file that
+        # corrupted again mid-run). Done before the schema lock and by every
+        # process: the copy is atomic (temp + os.replace) and idempotent, and
+        # workers that skip DDL still need a usable live file to connect to.
+        self._restore_from_durable_if_needed()
         if not self._try_acquire_schema_lock():
             logger.info(
                 "SQLite schema-init lock held by another process; skipping DDL "
@@ -1218,6 +1368,18 @@ class DatabaseManager:
                     cursor.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_type}")
                 except sqlite3.Error as e:
                     logger.error(f"Failed to add column {col_name}: {e}")
+
+        # incidents shipped without acknowledged_at; escalation state read the
+        # key, never found it, and could never report ACKED. Backfill it so
+        # IncidentManager.update_status can persist the real acknowledge time.
+        cursor.execute("PRAGMA table_info(incidents)")
+        incident_columns = [row[1] for row in cursor.fetchall()]
+        if "acknowledged_at" not in incident_columns:
+            logger.info("Adding missing column 'acknowledged_at' to incidents table.")
+            try:
+                cursor.execute("ALTER TABLE incidents ADD COLUMN acknowledged_at REAL")
+            except sqlite3.Error as e:
+                logger.error(f"Failed to add column acknowledged_at: {e}")
 
         # prediction_logs shipped without the outcome-verification columns
         # while PredictionLogModel and update_prediction_log read/write them.
@@ -1329,7 +1491,8 @@ class DatabaseManager:
                 longitude REAL,
                 snapshot_path TEXT,
                 assigned_to TEXT,
-                resolution_notes TEXT
+                resolution_notes TEXT,
+                acknowledged_at REAL
         )""")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_incidents_timestamp ON incidents(timestamp DESC);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);")
@@ -1842,6 +2005,20 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Error getting incident {incident_id}: {e}")
             return None
+
+    async def get_incidents_by_ids(self, incident_ids: List[str]) -> List[Dict]:
+        """Fetch many incidents in one query (bulk escalation polling)."""
+        if not incident_ids:
+            return []
+        placeholders = ",".join("?" for _ in incident_ids)
+        query = f"SELECT * FROM incidents WHERE id IN ({placeholders})"
+        try:
+            return await asyncio.to_thread(
+                self._execute_query, query, tuple(incident_ids)
+            )
+        except Exception as e:
+            logger.error(f"Error getting incidents by ids: {e}")
+            return []
 
     def _validate_query(self, query: str, params: tuple):
         """Validates query for potential SQL injection risks."""
@@ -3280,6 +3457,13 @@ class DatabaseManager:
 
     async def close(self):
         logger.info("DatabaseManager close called.")
+        # Final durable snapshot before tearing down: bounds how much of this
+        # session survives to the next one (rotation also refreshes it).
+        try:
+            if self._durable_db_path is not None:
+                self._write_durable_snapshot()
+        except Exception as e:
+            logger.warning(f"Durable DB snapshot on close failed: {e}")
         if self.async_engine:
             try:
                 await self.async_engine.dispose()
@@ -4047,10 +4231,11 @@ class DatabaseManager:
     def get_incident_lifecycle_stats(self, hours: int = 24) -> Dict[str, Any]:
         """Incident lifecycle aggregates from the incidents table.
 
-        time-to-last-update seconds = updated_at - timestamp (the incidents
-        table has no separate acknowledged_at; updated_at moves on status
-        changes, so this is an upper bound on acknowledge time and the best
-        available MTTR proxy without a schema change).
+        time-to-last-update seconds = updated_at - timestamp. For acknowledged
+        incidents this is an upper bound on acknowledge time (the incidents
+        table records acknowledged_at only since the SLA migration, so older
+        rows still only have updated_at); it remains the best available MTTR
+        proxy without backfilling history.
         """
         start_ts = time.time() - hours * 3600
         stats: Dict[str, Any] = {"hours": hours, "total": 0, "open": 0, "closed": 0}
