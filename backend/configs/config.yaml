@@ -1148,7 +1148,7 @@ multi_scale:
 # speeds (motion_comp.py). cv2 imported lazily; no-op when unavailable.
 camera_motion:
   compensation_enabled: true
-  compensation_frame_stride: 1
+  compensation_frame_stride: 4
   min_motion_px_per_frame: 0.5
   max_feature_points: 200
 speed_limit: 60
@@ -1168,7 +1168,7 @@ tracking:
   # detect_and_track -- INDEPENDENT of reid_assoc_frame_stride (which only
   # gates pre-tracker association embeddings). 2 preserves the coupled-era
   # cadence; the per-frame reid_budget_per_frame cap bounds GPU cost anyway.
-  reid_gallery_frame_stride: 2
+  reid_gallery_frame_stride: 3
   dynamic_matching_threshold: 0.85
   low_conf_association_threshold: 0.3
   giou_threshold: -0.2
