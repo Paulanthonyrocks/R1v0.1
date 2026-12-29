@@ -8,6 +8,7 @@ import threading
 import time
 import re
 import atexit
+import signal
 import json
 import numpy as np
 import msgpack
@@ -81,6 +82,30 @@ class FeedManager:
         self._stop_reader_flag = False
         self._is_shutting_down = False
         self._result_reader_task: Optional[asyncio.Task] = None
+
+        # Shutdown-signal guard: when SIGINT/SIGTERM arrives outside of the
+        # FastAPI lifespan (e.g. the tunnel/cloudflared process dies and the
+        # OS forwards the signal to our children but never runs lifespan
+        # cleanup), _is_shutting_down would stay False and the watchdog would
+        # restart feeds that exited cleanly from the signal. Handle the signal
+        # here so the flag is set regardless of which code path receives it.
+        try:
+            signal.signal(signal.SIGINT, self._on_shutdown_signal)
+            signal.signal(signal.SIGTERM, self._on_shutdown_signal)
+        except (ValueError, OSError):
+            # Not running on the main thread (e.g. under some test runners);
+            # signal handlers can only be registered there. The shutdown()
+            # path still sets _is_shutting_down directly.
+            pass
+
+    def _on_shutdown_signal(self, signum, frame):
+        """Signal handler: suppress watchdog feed restarts after SIGINT/SIGTERM."""
+        self._is_shutting_down = True
+        logger.info(
+            "Received signal %s; _is_shutting_down set to True to suppress "
+            "watchdog feed restarts.",
+            signum,
+        )
 
         # Communication
         # NOTE: Frames are delivered to clients via FeedBroadcaster ->

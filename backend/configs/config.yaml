@@ -752,7 +752,7 @@ performance:
   # inference_pool_manager.scale_pool: the full slot map is recomputed on
   # every scale, so with pool=2 W0 really owns slots [0,2,4] and the 3rd
   # feed batches there as intended.
-  inference_pool_size: 2
+  inference_pool_size: 3
   # Pin the autoscaler: when true, the scaling monitor never scales the
   # inference pool up OR down (see feed_manager._scaling_monitor_loop). Each
   # scale action respawns a worker that reloads YOLO+ReID onto the GPU; under
