@@ -98,15 +98,6 @@ class FeedManager:
             # path still sets _is_shutting_down directly.
             pass
 
-    def _on_shutdown_signal(self, signum, frame):
-        """Signal handler: suppress watchdog feed restarts after SIGINT/SIGTERM."""
-        self._is_shutting_down = True
-        logger.info(
-            "Received signal %s; _is_shutting_down set to True to suppress "
-            "watchdog feed restarts.",
-            signum,
-        )
-
         # Communication
         # NOTE: Frames are delivered to clients via FeedBroadcaster ->
         # ConnectionManager (WebSocket). For in-process consumers that
@@ -280,6 +271,22 @@ class FeedManager:
 
         # Register cleanup on exit
         atexit.register(self._atexit_cleanup)
+
+    def _on_shutdown_signal(self, signum, frame):
+        """Signal handler: suppress watchdog feed restarts after SIGINT/SIGTERM.
+
+        Called when SIGINT/SIGTERM arrives outside of the FastAPI lifespan
+        (e.g. the tunnel/cloudflared process dies and the OS forwards the
+        signal to our children but lifespan cleanup never runs). Sets
+        _is_shutting_down so the watchdog won't restart feeds that exited
+        cleanly from the signal.
+        """
+        self._is_shutting_down = True
+        logger.info(
+            "Received signal %s; _is_shutting_down set to True to suppress "
+            "watchdog feed restarts.",
+            signum,
+        )
 
     @property
     def process_registry(self):
