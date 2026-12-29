@@ -572,9 +572,11 @@ class DatabaseManager:
                 return None
 
         flag = header_flag()
-        if str(path).startswith("/kaggle"):
-            # Kaggle's /kaggle/working cannot serve the WAL -shm mmap: never
-            # run WAL there. Flip a still-WAL-flagged header to DELETE.
+        if str(path).startswith("/kaggle") or self._durable_db_path is not None:
+            # Kaggle's /kaggle/working cannot serve the WAL -shm mmap; never
+            # run WAL there. A durable-mirrored live DB (/tmp) shares the same
+            # constraint: avoid the first-run WAL fault entirely instead of
+            # waiting for a disk I/O error to trigger the fallback.
             mode = "delete"
             if flag == b"\x02\x02" and self._force_rollback_journal(path):
                 self._journal_forced = True
@@ -890,6 +892,10 @@ class DatabaseManager:
                     raise sqlite3.DatabaseError(f"quick_check reported: {row[0] if row else 'no rows'}")
                 finally:
                     conn.close()
+            except sqlite3.OperationalError:
+                # Transient (locked / disk I/O during probe) -- not corruption;
+                # don't quarantine a healthy live DB.
+                return
             except sqlite3.DatabaseError:
                 pass  # fall through to quarantine below
         stamp = int(time.time())
