@@ -731,9 +731,24 @@ class DatabaseManager:
                     conn.execute(f"PRAGMA journal_mode={mode};")
                 except sqlite3.Error:
                     if (mode or "").lower() == "wal":
-                        # Mount turned out not to serve WAL after all.
-                        conn.execute("PRAGMA journal_mode=DELETE;")
-                        mode = "delete"
+                        # Mount turned out not to serve WAL after all; try
+                        # rollback-journal via PRAGMA, then via raw header flip
+                        # as a last resort (raw file I/O works when SQLite's
+                        # own PRAGMA needs the -shm mmap it can't serve).
+                        try:
+                            conn.execute("PRAGMA journal_mode=DELETE;")
+                            mode = "delete"
+                        except sqlite3.Error:
+                            if self._force_rollback_journal(path):
+                                self._journal_forced = True
+                                self._journal_mode = "delete"
+                                mode = "delete"
+                            else:
+                                # Neither PRAGMA nor raw flip worked; proceed
+                                # with DELETE as a best guess so synchronous=FULL
+                                # is chosen below. SQLite will use whatever the
+                                # header says; write-level retries handle the rest.
+                                mode = "delete"
                 try:
                     conn.execute("PRAGMA busy_timeout=10000;")
                     conn.execute(f"PRAGMA synchronous={self._sync_mode_for_journal(mode)};")
