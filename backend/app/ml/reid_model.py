@@ -4,6 +4,7 @@ import torchvision.models as models
 import torchvision.transforms as T
 import numpy as np
 from typing import List, Optional
+from pathlib import Path
 import logging
 
 logger = logging.getLogger("app.ml.reid")

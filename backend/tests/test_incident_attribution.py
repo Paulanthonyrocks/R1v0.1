@@ -56,9 +56,12 @@ def _load_incidents_router():
     The router imports the services package (heavy: feed_manager -> numpy),
     so the siblings are MagicMocks; the functions under test run verbatim.
     """
-    app = types.ModuleType("app"); app.__path__ = []
-    app_models = types.ModuleType("app.models"); app_models.__path__ = []
-    app_services = types.ModuleType("app.services"); app_services.__path__ = []
+    app = types.ModuleType("app")
+    app.__path__ = []
+    app_models = types.ModuleType("app.models")
+    app_models.__path__ = []
+    app_services = types.ModuleType("app.services")
+    app_services.__path__ = []
     app_dependencies = types.ModuleType("app.dependency_injection")
     sys.modules.setdefault("app", app)
     sys.modules.setdefault("app.models", app_models)
@@ -69,7 +72,7 @@ def _load_incidents_router():
     # the status query annotation at DECORATION time (a MagicMock there
     # raises "Invalid args for response field" during exec_module).
     from enum import Enum as _Enum
-    from pydantic import BaseModel as _BaseModel
+    from pydantic import BaseModel as _BaseModel, ConfigDict as _ConfigDict, Field as _Field
 
     class _Incident(_BaseModel):
         id: str = "inc-0"
@@ -89,11 +92,35 @@ def _load_incidents_router():
         ACKNOWLEDGED = "acknowledged"
         RESOLVED = "resolved"
 
+    class _EscalationState(_BaseModel):
+        state: str
+        level: str | None = None
+
+    class _IncidentEscalationsResponse(_BaseModel):
+        states: dict[str, _EscalationState] = _Field(default_factory=dict)
+        missing: list[str] = _Field(default_factory=list)
+
+    class _EvidenceManifest(_BaseModel):
+        model_config = _ConfigDict(extra="allow")
+
+    class _EvidenceExportResponse(_BaseModel):
+        model_config = _ConfigDict(extra="allow")
+        incident_id: str = ""
+
+    class _EvidenceVerifyReport(_BaseModel):
+        model_config = _ConfigDict(extra="allow")
+        valid: bool = False
+        sealed: bool = False
+
     incidents_models = types.ModuleType("app.models.incidents")
     incidents_models.Incident = _Incident
     incidents_models.IncidentCreate = _IncidentCreate
     incidents_models.IncidentUpdate = _IncidentUpdate
     incidents_models.IncidentStatus = _IncidentStatus
+    incidents_models.IncidentEscalationsResponse = _IncidentEscalationsResponse
+    incidents_models.EvidenceManifest = _EvidenceManifest
+    incidents_models.EvidenceExportResponse = _EvidenceExportResponse
+    incidents_models.EvidenceVerifyReport = _EvidenceVerifyReport
     sys.modules["app.models.incidents"] = incidents_models
     status_enum = _IncidentStatus
     services_mod = types.ModuleType("app.services.services")

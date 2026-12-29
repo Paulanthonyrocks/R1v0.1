@@ -277,14 +277,21 @@ class GlobalReIDManager:
                                     f"matrix {self.gallery_matrix.shape} vs expected "
                                     f"(N, {self.embedding_dim}), ids={len(self.gallery_ids)}"
                                 )
-                                self.gallery_matrix = None
-                                self.gallery_ids = []
+                                self._discard_gallery_locked()
                         except Exception:
-                            self.gallery_matrix = None
-                            self.gallery_ids = []
+                            self._discard_gallery_locked()
             logger.info(f"ReID state loaded from Pickle. Total IDs: {len(self.gallery_ids)}")
         except Exception as e:
             logger.error(f"Failed to load ReID state from pickle: {e}")
+
+    def _discard_gallery_locked(self) -> None:
+        """Drop the gallery AND the lookups that reference its IDs (caller
+        holds self._lock). Leaving local_to_global/metadata_store behind
+        keeps bindings to global IDs no longer present in gallery_ids."""
+        self.gallery_matrix = None
+        self.gallery_ids = []
+        self.local_to_global = {}
+        self.metadata_store = {}
 
     def _normalize(self, vector: np.ndarray) -> np.ndarray:
         # Canonicalize dtype: all gallery math and byte serialization assume

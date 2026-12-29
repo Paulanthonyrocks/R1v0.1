@@ -1278,19 +1278,24 @@ class DatabaseManager:
         if not self.sqlite_db_path:
             logger.error("Cannot initialize SQLite DB: path not set.")
             return
-        # Restore from the durable mirror if the live file is missing or
-        # corrupt (fresh /tmp after a Kaggle session aside, or a file that
-        # corrupted again mid-run). Done before the schema lock and by every
-        # process: the copy is atomic (temp + os.replace) and idempotent, and
-        # workers that skip DDL still need a usable live file to connect to.
-        self._restore_from_durable_if_needed()
+        # Restore and schema DDL both run under the schema lock: a worker that
+        # restored from the durable mirror outside the lock could os.replace()
+        # the snapshot over the live file AFTER the lock owner had already
+        # started migrating/writing it. Processes that lose the lock wait for
+        # the owner to leave a healthy live file instead of touching it.
         if not self._try_acquire_schema_lock():
-            logger.info(
-                "SQLite schema-init lock held by another process; skipping DDL "
-                "(the first DatabaseManager in the run owns the schema)."
+            path = Path(self.sqlite_db_path)
+            for _ in range(150):
+                if self._db_file_is_healthy(path):
+                    return
+                time.sleep(0.2)
+            logger.warning(
+                "SQLite schema-init lock held by another process; live DB "
+                f"{path} is not healthy yet after 30s; skipping DDL."
             )
             return
         try:
+            self._restore_from_durable_if_needed()
             self._quarantine_corrupt_db()
             # Decide the journal mode at boot under the schema lock, before any
             # worker process opens the file: on mounts that can't serve the
@@ -4252,7 +4257,7 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Failed to compute incident lifecycle stats: {e}")
             return stats
-        open_statuses = {"NEW", "ACKNOWLEDGED", "INVESTIGATING"}
+        open_statuses = {"NEW", "REPORTED", "ACKNOWLEDGED", "INVESTIGATING"}
         by_severity: Dict[str, int] = {}
         update_seconds: List[float] = []
         for row in rows:

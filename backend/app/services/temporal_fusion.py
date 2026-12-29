@@ -31,8 +31,10 @@ Det = Tuple[Any, Any, float, Any]  # (bbox, cls, conf, embedding)
 
 
 def iou(b1: Sequence[float], b2: Sequence[float]) -> float:
-    x1 = max(b1[0], b2[0]); y1 = max(b1[1], b2[1])
-    x2 = min(b1[2], b2[2]); y2 = min(b1[3], b2[3])
+    x1 = max(b1[0], b2[0])
+    y1 = max(b1[1], b2[1])
+    x2 = min(b1[2], b2[2])
+    y2 = min(b1[3], b2[3])
     inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
     a1 = max(0.0, b1[2] - b1[0]) * max(0.0, b1[3] - b1[1])
     a2 = max(0.0, b2[2] - b2[0]) * max(0.0, b2[3] - b2[1])
@@ -46,12 +48,18 @@ def _iou_matrix(a: List[Sequence[float]], b: List[Sequence[float]]) -> "np.ndarr
         return np.zeros((len(a), len(b)), dtype=np.float64)
     a_arr = np.asarray(a, dtype=np.float64)
     b_arr = np.asarray(b, dtype=np.float64)
-    ax1 = a_arr[:, 0:1]; ay1 = a_arr[:, 1:2]
-    ax2 = a_arr[:, 2:3]; ay2 = a_arr[:, 3:4]
-    bx1 = b_arr[:, 0:1]; by1 = b_arr[:, 1:2]
-    bx2 = b_arr[:, 2:3]; by2 = b_arr[:, 3:4]
-    ix1 = np.maximum(ax1, bx1.T); iy1 = np.maximum(ay1, by1.T)
-    ix2 = np.minimum(ax2, bx2.T); iy2 = np.minimum(ay2, by2.T)
+    ax1 = a_arr[:, 0:1]
+    ay1 = a_arr[:, 1:2]
+    ax2 = a_arr[:, 2:3]
+    ay2 = a_arr[:, 3:4]
+    bx1 = b_arr[:, 0:1]
+    by1 = b_arr[:, 1:2]
+    bx2 = b_arr[:, 2:3]
+    by2 = b_arr[:, 3:4]
+    ix1 = np.maximum(ax1, bx1.T)
+    iy1 = np.maximum(ay1, by1.T)
+    ix2 = np.minimum(ax2, bx2.T)
+    iy2 = np.minimum(ay2, by2.T)
     inter = np.maximum(ix2 - ix1, 0.0) * np.maximum(iy2 - iy1, 0.0)
     area_a = np.maximum(ax2 - ax1, 0.0) * np.maximum(ay2 - ay1, 0.0)
     area_b = np.maximum(bx2 - bx1, 0.0) * np.maximum(by2 - by1, 0.0)

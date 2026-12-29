@@ -112,7 +112,20 @@ async def update_incident(
     update_data = update.model_dump(exclude_unset=True)
     if not update_data:
         return existing
-        
+
+    new_status = update_data.get("status")
+    if new_status is not None:
+        new_status = getattr(new_status, "value", new_status)
+        update_data["status"] = new_status
+        # Keep acknowledged_at consistent with /acknowledge and /resolve so
+        # the escalation SLA reflects the first transition out of open states
+        # (a later PATCH must not move the acknowledge time via updated_at).
+        if (
+            new_status not in ("NEW", "REPORTED")
+            and existing.get("acknowledged_at") is None
+        ):
+            update_data["acknowledged_at"] = time.time()
+
     update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
     
     success = await manager._db_manager.update_incident(incident_id, update_data)
