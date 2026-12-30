@@ -166,7 +166,10 @@ firebase_admin:
 # 20-33% free). Keep 5: ingest at the drain rate and the shed valve stays
 # quiet. If a future stress run is needed, copy the video back to v2 to
 # revert in one edit.
-fps: 5
+# 2026-12-30: 5 -> 4. Feed_1's worker (W0) ceilings ~4 fps on the dense scene;
+# ingest at 5 built a growing backlog. Must equal video_output.fps and
+# video_processing.target_fps -- a mismatch silently caps throughput.
+fps: 4
 incident_detection:
   congestion_speed_threshold: 20
   density_threshold: 10
@@ -1163,12 +1166,16 @@ tracking:
   # every Nth frame; off-frames associate on motion only (emb=None path).
   # 1 = legacy every-frame. Nov-24 run: reid_assoc alone was 25-54 ms of the
   # 67-92 ms track_post, so stride 2 roughly halves the per-frame GPU cost.
-  reid_assoc_frame_stride: 2
+  # 2026-12-30: 2 -> 4. Feed_1 (59.5 dets/frame) held Worker 0's track_post at
+  # ~165 ms/frame = ~4.0 fps ceiling vs 5 fps ingest, so its backlog grew ~70
+  # frames/min. Halving ReID cadence again cuts reid_assoc ~65 -> ~35 ms.
+  reid_assoc_frame_stride: 4
   # Gallery-refresh cadence for post-tracker ReID embeddings in
   # detect_and_track -- INDEPENDENT of reid_assoc_frame_stride (which only
   # gates pre-tracker association embeddings). 2 preserves the coupled-era
   # cadence; the per-frame reid_budget_per_frame cap bounds GPU cost anyway.
-  reid_gallery_frame_stride: 3
+  # 2026-12-30: 3 -> 6, same Feed_1 backlog drive as reid_assoc stride above.
+  reid_gallery_frame_stride: 6
   dynamic_matching_threshold: 0.85
   low_conf_association_threshold: 0.3
   giou_threshold: -0.2
@@ -1426,7 +1433,8 @@ video_output:
   # Reduced from 8 to 5 to match sustainable inference throughput (~2-5 fps/worker).
   # STRESS RUN (temporary): 5 -> 15 = native fps, removes the ingest throttle.
   # Watch METRICS drop split + SHM-STATS free fraction; revert to 5 after.
-  fps: 5
+  # 2026-12-30: 5 -> 4 to match target_fps (see top-level fps note).
+  fps: 4
   # JPEG quality for the WIRE copy the inference worker re-encodes from the
   # raw SHM frame (perception runs on raw BGR; this JPEG is only the
   # central_output / recording payload). Kept at the historical 70 so tunnel
@@ -1454,7 +1462,9 @@ video_processing:
   # STRESS RUN (temporary): 5 -> 15 to match target_fps; revert to 5 after.
   # 2026-12-03: stress run COMPLETED (ingest ceiling ~19.8 fps vs drain
   # ~7.1 fps/feed) and reverted. Keep at the drain rate.
-  target_fps: 5
+  # 2026-12-30: 5 -> 4. W0 (Feed_1) drains ~4.7 fps after the ReID stride cut;
+  # ingest at 4 keeps it ahead. Must match fps + video_output.fps.
+  target_fps: 4
   # Adaptive streaming: when TRUE the pipeline ships TWO JPEGs per frame
   # (full-res and a downscaled "small" tier) and lets the broadcaster pick by
   # client RTT. This is a bandwidth-conservation optimization for mixed
