@@ -936,7 +936,7 @@ class DatabaseManager:
 
     @classmethod
     def _pick_live_db_dir(cls, db_name: str) -> Path:
-        """Choose the live-DB directory on a corruption-prone mount.
+        """Choose the live-DB FILE path on a corruption-prone mount.
 
         Prefers /dev/shm/route_one (tmpfs, RAM-backed -- no journaling
         filesystem to corrupt, and the frame pool proves it survives this
@@ -975,14 +975,19 @@ class DatabaseManager:
                 f"Live DB directory: {cand} "
                 f"(tmpfs free: {free / (1024 * 1024):.0f} MiB)"
             )
-            return cand
+            # MUST return the FILE path (cand / db_name), not the directory:
+            # the caller assigns it to sqlite_db_path and hands it straight
+            # to sqlite3.connect(). Jan-2 01:44 boot crash: returning the
+            # bare directory made connect() fail with "unable to open
+            # database file" and took the whole backend down at lifespan.
+            return cand / db_name
         # Neither candidate worked (no /tmp?): last resort is the configured
         # parent -- corrupt-prone, but a running DB beats no DB.
         logger.error(
             "No writable live-DB candidate directory found; falling through "
             "to /tmp/route_one anyway."
         )
-        return candidates[1]
+        return candidates[1] / db_name
 
     @staticmethod
     def _db_file_is_healthy(path: Path) -> bool:
