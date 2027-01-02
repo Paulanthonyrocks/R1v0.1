@@ -349,17 +349,31 @@ def database_writer_process(
                         )
 
                 reid_batch = [it for it in valid_items if it["type"] == "reid_identity"]
+                saved_reid = 0
+                reid_failed = 0
                 if reid_batch:
-                    saved_reid = 0
                     for it in reid_batch:
                         try:
-                            db_manager.save_reid_identity(**it["data"])
-                            saved_reid += 1
+                            # save_reid_identity returns False (it does NOT
+                            # raise) when the write fails internally -- the
+                            # old code counted that as a saved identity, so a
+                            # wiped/recovering DB silently "saved" zero rows
+                            # while the summary claimed success. Honor the
+                            # return value and re-enqueue real failures like
+                            # every other stream.
+                            if db_manager.save_reid_identity(**it["data"]):
+                                saved_reid += 1
+                            else:
+                                reid_failed += 1
+                                failed_items.append(it)
                         except Exception as e:
                             logger.error(f"Failed to save ReID identity {it.get('data', {}).get('global_id')}: {e}")
                             failed_items.append(it)
-                    if saved_reid:
-                        logger.debug(f"Saved {saved_reid} ReID identities to DB.")
+                    if saved_reid or reid_failed:
+                        logger.info(
+                            f"ReID identities: saved={saved_reid} "
+                            f"failed={reid_failed} (batch of {len(reid_batch)})"
+                        )
 
                 # Gallery-bound prune of the reid_identities table, dispatched
                 # by GlobalReIDManager._cleanup through this queue so only
@@ -436,7 +450,7 @@ def database_writer_process(
                         q_depth = db_queue.qsize()
                     except (NotImplementedError, Exception):
                         q_depth = "unknown"
-                    logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, feed_metrics={len(feed_metrics_batch)}, track_summaries={len(track_summary_batch)}, movements={len(movement_batch)}, negative_samples={len(negative_sample_batch)}, safety_events={len(safety_event_batch)}, failures={len(failed_items)}), queue_depth={q_depth}")
+                    logger.info(f"Batch summary (30s): {total} items processed (vehicles={len(vehicle_batch)}, alerts={len(alert_items)}, identified={len(identified_batch)}, feed_metrics={len(feed_metrics_batch)}, track_summaries={len(track_summary_batch)}, movements={len(movement_batch)}, negative_samples={len(negative_sample_batch)}, safety_events={len(safety_event_batch)}, reid_identities={len(reid_batch)}, reid_saved={saved_reid}, reid_failed={reid_failed}, failures={len(failed_items)}), queue_depth={q_depth}")
                     last_metrics_log = now
 
                 # Periodic DB maintenance: refresh the durable snapshot (or

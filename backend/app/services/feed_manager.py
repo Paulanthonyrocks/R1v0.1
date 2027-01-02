@@ -1902,17 +1902,19 @@ class FeedManager:
             entry.get("video_writer_queue").name
                 if entry.get("video_writer_queue") is not None
                 else None,
-            # New: per-feed Redis stop-key name. The parent already creates
+            # Per-feed Redis stop-key. The parent creates
             # entry["stop_event"] = RedisEvent('feed_stop_' + feed_id) at
-            # start time (line ~1274). Before this plumbing, _terminate_resources
-            # would call stop_event.set() but the worker never read the key
-            # -- it was checking the GLOBAL signal:pipeline_stop only -- so
-            # graceful stop was a no-op and every per-feed termination fell
-            # through to SIGTERM after a full 1.0s join wait. Pass the key
-            # name (not the RedisEvent handle, which isn't picklable across
-            # multiprocessing.Process) and let the worker check it via
-            # Redis EXISTS inside should_stop(), throttled to ~625ms cadence.
-            (lambda ev: getattr(ev, "name", None))(entry.get("stop_event")),
+            # start time (~line 1580). RedisEvent.set() writes to ev.key =
+            # "event:feed_stop_{feed_id}", so the child MUST check that
+            # prefixed key: passing ev.name (the bare "feed_stop_{feed_id}")
+            # made the child's EXISTS() miss forever -- every per-feed stop
+            # fell through to SIGTERM after the full grace wait (Jan-1 run:
+            # all 3 feeds escalated at 13:40:41, children exited ~150ms
+            # later via the SIGTERM handler's per-frame flag check). Pass
+            # the key (not the RedisEvent handle, which isn't picklable
+            # across multiprocessing.Process) and let the worker check it
+            # via Redis EXISTS inside should_stop(), throttled to ~625ms.
+            (lambda ev: getattr(ev, "key", None))(entry.get("stop_event")),
         )
 
         process = Process(

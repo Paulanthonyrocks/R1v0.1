@@ -24,9 +24,11 @@ class LoggingConfig(BaseModel):
 class DatabaseConfig(BaseModel):
     db_path: str = "backend/data/vehicle_data.db"
     # Optional live SQLite path. Empty = auto: when db_path lives under
-    # /kaggle (overlayfs, corrupts SQLite mid-run) the live DB is kept at
-    # /tmp/route_one/<name> and db_path becomes the durable snapshot mirror;
-    # otherwise live == db_path. Set this to db_path to disable the split.
+    # /kaggle (overlayfs, corrupts SQLite mid-run) the live DB is kept on
+    # tmpfs -- /dev/shm/route_one/<name> preferred, /tmp/route_one/<name>
+    # fallback (capacity-guarded, see DatabaseManager._pick_live_db_dir) --
+    # and db_path becomes the durable snapshot mirror; otherwise live ==
+    # db_path. Set this to db_path to disable the split.
     live_db_path: str = ""
     connection_timeout: int = 30
     query_timeout: int = 60

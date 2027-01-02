@@ -75,8 +75,10 @@ database:
   db_path: backend/data/vehicle.db
   # Live SQLite path override. Leave empty: on Kaggle (db_path under
   # /kaggle, whose mount corrupts SQLite mid-run -- three full wipes in the
-  # 66-min Dec-21 run) the live DB is kept at /tmp/route_one/vehicle.db and
-  # db_path becomes the durable snapshot mirror; elsewhere live == db_path.
+  # 66-min Dec-21 run, three more quarantines on /tmp/route_one in the
+  # 47.7-min Jan-1 run) the live DB is kept on tmpfs -- /dev/shm/route_one/
+  # vehicle.db preferred, /tmp/route_one/vehicle.db fallback -- and db_path
+  # becomes the durable snapshot mirror; elsewhere live == db_path.
   live_db_path: ""
   # Planning-tier rollups (metrics_rollups): rows expiring past
   # retention_days are aggregated into 15-min buckets BEFORE the prune
@@ -89,7 +91,19 @@ database:
   # VACUUM INTO + os.replace swap silently dropped rows written by other
   # processes between snapshot and swap (they held fds to the old inode).
   # 0 disables.
-  rotation_interval_minutes: 10
+  # 10 -> 5 (2027-01-02): the live DB now lives on /dev/shm (tmpfs), so
+  # this interval is the data-loss-exposure bound for a tmpfs eviction or
+  # crash, not a corruption-window hedge. Jan-1 measured live-file
+  # lifetimes of 7.5 and 11.5 min and the 13:24 restore rolled back ~8.4
+  # min of committed writes (~75 vehicle rows + metrics/tracks/movements)
+  # against the ~13:16 snapshot; 5 min beats both observed lifetimes and
+  # halves the worst-case rollback. Gating question resolved: in-place
+  # VACUUM is NOT a corruption source here -- with a durable mirror
+  # configured, rotate_database() takes the snapshot branch (zero "compacted
+  # in place" lines in the Jan-1 log), so a shorter interval cannot make
+  # corruption more likely. Snapshot cost is a backup-API copy of a pruned
+  # DB from the single writer process; negligible at 5-min cadence.
+  rotation_interval_minutes: 5
   schema:
     car_color: TEXT
     car_model: TEXT
@@ -130,7 +144,15 @@ feed_manager:
   # stop_event.set()") even though it had already terminated. The escalation
   # is safe late and expensive early; 2.5s covers the observed cleanup at
   # 15fps throttle. Worst case at 8 feeds = 20s, vs timeout_graceful_shutdown=25.
-  stop_grace_seconds: 2.5
+  # Raised 2.5 -> 5.0 (2027-01-02): secondary margin only -- the Jan-1 root
+  # cause of the universal escalation was the bare-vs-`event:`-prefixed
+  # per-feed stop-key mismatch (fixed in _launch_worker: the child now
+  # checks ev.key), so graceful stops should land inside the throttle window
+  # and never reach this deadline. 5.0s absorbs post-loop SHM/Redis release
+  # under load if a stop is ever observed late; worst case at 8 feeds = 40s
+  # exceeds timeout_graceful_shutdown=25, so drop back toward 2.5 if the
+  # pool grows past ~5 feeds WITHOUT the escalation warnings disappearing.
+  stop_grace_seconds: 5.0
   # Graceful window for the INFERENCE POOL to exit after the global stop
   # signal at shutdown (feed_manager._stop_inference_pool). Was a hardcoded
   # 5s (50 x 0.1s); the 2026-12-04 clean 5fps shutdown still needed the full

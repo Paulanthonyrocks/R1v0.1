@@ -145,13 +145,11 @@ class DatabaseManager:
             (config.get("database", {}) or {}).get("rollup_bucket_seconds", 900)
             or 900
         )
-        # Proactive rotation interval (minutes); <= 0 disables (sentinel:
-        # never "unlimited"). Read by the database writer's loop only --
-        # single-writer discipline keeps the swap coordinated.
-        self.rotation_interval_minutes = int(
-            (config.get("database", {}) or {}).get("rotation_interval_minutes", 0)
-            or 0
-        )
+        # NOTE: database.rotation_interval_minutes is NOT stored here -- the
+        # database writer process reads it from the config dict directly
+        # (database_writer.py). A self.rotation_interval_minutes attribute
+        # lived here with zero readers (grep-verified 2027-01-02) and was
+        # removed; do not re-add it.
 
         # Initialize databases
         if self.sqlite_db_path:
@@ -268,10 +266,13 @@ class DatabaseManager:
 
             # Live-vs-durable split: /kaggle/working (overlayfs) corrupts a live
             # SQLite file mid-run (Dec-21: three full wipes in 66 minutes even
-            # with rotation + DELETE journal). Keep the live DB on the local
-            # /tmp filesystem and mirror validated snapshots back to the
-            # configured db_path, which becomes the cross-session durable copy.
-            # Config `database.live_db_path` overrides the auto-detection;
+            # with rotation + DELETE journal). /tmp/route_one corrupted AGAIN on
+            # the Jan-1 run (3 quarantines in 47.7 min, file lifetimes 7.5 and
+            # 11.5 min), so the live DB now prefers /dev/shm (tmpfs, RAM-backed
+            # -- the SHM frame pool already proves it survives this write load)
+            # and falls back to /tmp. Validated snapshots are mirrored back to
+            # the configured db_path, which becomes the cross-session durable
+            # copy. Config `database.live_db_path` overrides the auto-detection;
             # pointing it at db_path disables the split.
             live_raw = (db_config.get("live_db_path") or "").strip()
             if live_raw:
@@ -280,7 +281,7 @@ class DatabaseManager:
                     live_path = Path(__file__).resolve().parent.parent.parent.parent / live_path
                 live_path = live_path.resolve()
             elif self._is_corruption_prone_path(configured_path):
-                live_path = Path("/tmp/route_one") / configured_path.name
+                live_path = self._pick_live_db_dir(configured_path.name)
             else:
                 live_path = configured_path
 
@@ -927,6 +928,62 @@ class DatabaseManager:
             return False
         return "kaggle" in parts
 
+    # Minimum free space on the tmpfs holding the live DB. /dev/shm also
+    # hosts the SHM frame pool (shm_pool_size x shm_frame_size), so the
+    # check is a floor, not a reservation: if the pool has already eaten
+    # the tmpfs, the live DB falls back to /tmp rather than failing boot.
+    _LIVE_DB_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+    @classmethod
+    def _pick_live_db_dir(cls, db_name: str) -> Path:
+        """Choose the live-DB directory on a corruption-prone mount.
+
+        Prefers /dev/shm/route_one (tmpfs, RAM-backed -- no journaling
+        filesystem to corrupt, and the frame pool proves it survives this
+        write load); falls back to /tmp/route_one when /dev/shm is missing,
+        unwritable, or below _LIVE_DB_MIN_FREE_BYTES free. The durable
+        mirror (configured db_path) is the cross-session copy either way,
+        so a tmpfs eviction costs at most one rotation interval of rows.
+        Logs the verdict so the next run's boot lines say WHERE the live
+        DB actually landed and why.
+        """
+        candidates = (Path("/dev/shm/route_one"), Path("/tmp/route_one"))
+        for cand in candidates:
+            try:
+                cand.mkdir(parents=True, exist_ok=True)
+                probe = cand / f".live_db_write_test.{os.getpid()}"
+                probe.write_bytes(b"x")
+                probe.unlink()
+            except OSError as e:
+                logger.warning(
+                    f"Live DB candidate {cand} unusable ({e}); trying next."
+                )
+                continue
+            try:
+                free = shutil.disk_usage(str(cand)).free
+            except OSError:
+                free = -1
+            if cand == candidates[0] and free < cls._LIVE_DB_MIN_FREE_BYTES:
+                logger.warning(
+                    f"/dev/shm has only {free / (1024 * 1024):.0f} MiB free "
+                    f"(< {cls._LIVE_DB_MIN_FREE_BYTES // (1024 * 1024)} MiB "
+                    "floor; SHM frame pool may have consumed it); live DB "
+                    "falls back to /tmp/route_one."
+                )
+                continue
+            logger.info(
+                f"Live DB directory: {cand} "
+                f"(tmpfs free: {free / (1024 * 1024):.0f} MiB)"
+            )
+            return cand
+        # Neither candidate worked (no /tmp?): last resort is the configured
+        # parent -- corrupt-prone, but a running DB beats no DB.
+        logger.error(
+            "No writable live-DB candidate directory found; falling through "
+            "to /tmp/route_one anyway."
+        )
+        return candidates[1]
+
     @staticmethod
     def _db_file_is_healthy(path: Path) -> bool:
         """Header magic + quick_check + at least one table. False for
@@ -1099,6 +1156,11 @@ class DatabaseManager:
         if not locked:
             # Another process holds recovery; give it a brief window to finish
             # replacing the file and accept it if healthy with tables.
+            # Every exit here is a recovery VERDICT and must be logged: the
+            # Jan-1 13:36 event left two definitive-signature probe failures
+            # and zero decision lines -- these silent accepts are exactly
+            # where a torn-read false positive (or a real quarantine) becomes
+            # invisible in the log.
             for _ in range(10):
                 time.sleep(0.2)
                 if path.exists():
@@ -1112,10 +1174,21 @@ class DatabaseManager:
                         finally:
                             probe.close()
                         if n > 0 and qc is not None and qc[0] == "ok":
+                            logger.info(
+                                f"Recovery verdict: ACCEPT (lock-holder) -- "
+                                f"{path} was recreated healthy by the process "
+                                f"holding the schema lock ({n} tables, "
+                                "quick_check ok); accepting without quarantine."
+                            )
                             self._configure_sqlite_async_engine(path)
                             return True
                     except sqlite3.Error:
                         pass
+            logger.warning(
+                f"Recovery verdict: REJECT (lock-holder) -- no healthy DB "
+                f"appeared at {path} within 2s while another process held the "
+                "schema lock."
+            )
             return False
         try:
             # Re-check in case another process already finished recreating it.
@@ -1130,6 +1203,11 @@ class DatabaseManager:
                     finally:
                         probe.close()
                     if n > 0 and qc is not None and qc[0] == "ok":
+                        logger.info(
+                            f"Recovery verdict: ACCEPT (re-check) -- {path} "
+                            f"is already healthy ({n} tables, quick_check ok); "
+                            "another process finished recreating it first."
+                        )
                         self._configure_sqlite_async_engine(path)
                         return True
                 except sqlite3.Error:
@@ -1149,12 +1227,21 @@ class DatabaseManager:
             # file.
             self._quarantine_corrupt_db(force=True)
             if path.exists():
+                logger.error(
+                    f"Recovery verdict: REJECT -- quarantine of {path} did "
+                    "not remove the file; surfacing the original error."
+                )
                 return False  # quarantine failed; surface the original error
             # Prefer the durable mirror over an empty schema: a corrupted live
             # file used to wipe every incident/evidence/ReID row. The mirror is
             # the last validated snapshot, so recovery now restores data
             # instead of starting from zero.
             if self._restore_from_durable_if_needed():
+                logger.info(
+                    f"Recovery verdict: RESTORE -- live DB {path} restored "
+                    "from the durable mirror (quarantined corrupt file kept "
+                    "for forensics)."
+                )
                 try:
                     self._configure_sqlite_async_engine(path)
                 except Exception as e:
@@ -1162,7 +1249,13 @@ class DatabaseManager:
                         f"Could not recreate async engine after durable restore: {e}"
                     )
                 return True
-            return self._create_fresh_schema_with_retry(path)
+            restored = self._create_fresh_schema_with_retry(path)
+            if not restored:
+                logger.error(
+                    f"Recovery verdict: REJECT -- no healthy DB at {path} "
+                    "after quarantine + 3 fresh-schema attempts."
+                )
+            return restored
         finally:
             self._release_schema_lock()
 
@@ -1267,6 +1360,10 @@ class DatabaseManager:
         if not self.sqlite_db_path:
             return False
         if not self._try_acquire_schema_lock():
+            logger.info(
+                "Self-heal verdict: DEFER -- another process owns the "
+                "empty-DB repair (schema lock held)."
+            )
             return False  # another process owns the repair
         try:
             path = Path(self.sqlite_db_path)
@@ -1280,6 +1377,10 @@ class DatabaseManager:
                     finally:
                         probe.close()
                     if n > 0:
+                        logger.info(
+                            f"Self-heal verdict: ACCEPT -- {path} already has "
+                            f"{n} tables; repaired while we waited for the lock."
+                        )
                         return False  # repaired while we waited for the lock
                 except sqlite3.Error:
                     return False

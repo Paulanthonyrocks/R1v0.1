@@ -112,16 +112,18 @@ class GlobalReIDManager:
         # state with a stale snapshot.
         self._warm_started = False
         # Warm start is DEFERRED to the first trigger (set_db_manager, or the
-        # first match_or_register via _ensure_warm_started): DB first, pickle
-        # fallback, exactly once per process, source logged. Loading the pickle
-        # unconditionally here used to pre-populate gallery_ids, which made
-        # the DB pull in set_db_manager unreachable (its `not self.gallery_ids`
-        # guard never fired) -- two stores for one FR, one silently dead.
+        # first match_or_register via _ensure_warm_started): DB first, Redis
+        # fallback, pickle last resort, exactly once per process, source
+        # logged (and a COLD GALLERY verdict when all three are empty).
+        # Loading the pickle unconditionally here used to pre-populate
+        # gallery_ids, which made the DB pull in set_db_manager unreachable
+        # (its `not self.gallery_ids` guard never fired) -- two stores for one
+        # FR, one silently dead.
 
     def set_db_manager(self, db_manager):
         self.db_manager = db_manager
         if not self._warm_started:
-            self.load_state()  # declared order: DB first, pickle fallback; one-shot
+            self.load_state()  # declared order: DB -> Redis -> pickle; one-shot
 
     def _ensure_warm_started(self):
         """Lazy one-shot warm start for processes that never got set_db_manager."""
@@ -210,9 +212,25 @@ class GlobalReIDManager:
             )
             return
         self._warm_started = True
+        # Source order: Database -> Redis -> pickle. The DB is the most
+        # complete store (full metadata JSON); Redis is the cross-process
+        # live gallery that SURVIVES DB corruption (the match_or_register
+        # sync block writes reid:emb/meta/gallery unconditionally), which
+        # is the Jan-1 cold-gallery-every-run recovery path; the pickle is
+        # the owner-process last resort. The final verdict is logged even
+        # when cold, so a run's logs say WHERE identity state came from
+        # (or that it came from nowhere) without inferring from absent lines.
         if self._load_from_db():
             return
+        if self._load_from_redis():
+            return
         self._load_from_pickle()
+        if not self.gallery_ids:
+            logger.warning(
+                "ReID warm start verdict: COLD GALLERY -- no identities in "
+                "DB, Redis or pickle; every vehicle will re-register as a "
+                "new global id until the gallery refills."
+            )
 
     def _load_from_db(self) -> bool:
         """Startup pull of the gallery from the DB. Returns True on load."""
@@ -247,6 +265,34 @@ class GlobalReIDManager:
                     return True
         except Exception as e:
             logger.error(f"Failed to load ReID state from DB: {e}")
+        return False
+
+    def _load_from_redis(self) -> bool:
+        """Warm-start pull from the Redis gallery. Returns True on load.
+
+        Reuses _sync_from_redis -- the SAME batched-pipeline, dim-guarded
+        merge the runtime sync uses -- so there is one implementation of
+        the Redis gallery pull. The gallery is empty at warm start, so
+        the merge is a full pull. Redis entries carry the gallery TTL
+        (ttl_seconds), so this recovers identities seen within the last
+        TTL window: the cross-restart / post-DB-corruption path the DB
+        pull missed on Jan-1 (DB wiped by corruption, pickle empty or
+        stale -> cold gallery every run despite a fully maintained
+        reid:gallery in Redis).
+        """
+        if not self.redis:
+            return False
+        try:
+            self._sync_from_redis()
+        except Exception as e:
+            logger.error(f"Failed to load ReID state from Redis: {e}")
+            return False
+        if self.gallery_ids:
+            logger.info(
+                f"ReID state loaded from Redis. Total IDs: "
+                f"{len(self.gallery_ids)}"
+            )
+            return True
         return False
 
     def _load_from_pickle(self) -> None:
